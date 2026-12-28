@@ -1,0 +1,116 @@
+/// What a request and a reply look like, for the code `@derive(remote.Api)` writes.
+///
+/// A request is `{"op":"top","contract":"9f..","args":[..]}`. A reply is an object with one member:
+/// `ok` with the answer, `error` with a [[remote.Error]], or `fails.calc.Empty` with a failure of that type.
+namespace remote.internal
+
+/// A request that arrived: which operation, and the text of each argument.
+pub struct Call { op: str, args: Vec<str> }
+/// A reply that arrived: the name of its one member, and that member's text.
+pub struct Reply { name: str, text: str }
+
+pub fn text<T: std.Json>(x: T) -> str { std.json.encode(x) }
+
+/// The members of `s`, an object without anything after it, each with its value's text.
+priv fn members(s: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let bytes: [u8] = s
+    let at: u64 = 0
+    take(bytes, mut at, "{")?
+    loop {
+        let name: str = std.Json.from_json(bytes, mut at)?
+        take(bytes, mut at, ":")?
+        out.push((name, std.json.raw_value_at(bytes, mut at, 1)?))
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len() && bytes[at] == ',' { at += 1 } else { break }
+    }
+    take(bytes, mut at, "}")?
+    finish(bytes, at)?
+    out
+}
+/// The text of each item of the list `s`.
+priv fn items(s: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let at: u64 = 0
+    take(bytes, mut at, "[")?
+    at = std.json.skip_ws(bytes, at)
+    if at < bytes.len() && bytes[at] == ']' { return out }
+    loop {
+        out.push(std.json.raw_value_at(bytes, mut at, 1)?)
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len() && bytes[at] == ',' { at += 1 } else { break }
+    }
+    take(bytes, mut at, "]")?
+    out
+}
+priv fn take(bytes: [u8], mut at: u64, mark: str) fails { std.json.Bad } {
+    at = std.json.skip_ws(bytes, at)
+    if at >= bytes.len() || bytes[at] != mark.byte(0) { fail std.json.Bad { at, expected: "`$mark`", found: if at >= bytes.len() { .End } else { .Other } } }
+    at += 1
+}
+priv fn finish(bytes: [u8], at: u64) fails { std.json.Bad } {
+    let end = std.json.skip_ws(bytes, at)
+    if end < bytes.len() { fail std.json.Bad { at: end, expected: "the end", found: .Other } }
+}
+
+// The near side.
+
+/// Sends one call and reads which member the reply has.
+pub fn ask(op: str, contract: str, args: Vec<str>) -> Reply needs { remote.Carrier } fails { remote.Error } {
+    reply_of(remote.Carrier.carry(request_of(op, contract, args))?)?
+}
+pub fn ask_module(op: str, contract: str, args: Vec<str>) -> Reply needs { remote.Module } fails { remote.Error } {
+    reply_of(remote.Module.call(request_of(op, contract, args))?)?
+}
+priv fn request_of(op: str, contract: str, args: Vec<str>) -> str {
+    "{\"op\":\"$op\",\"contract\":\"$contract\",\"args\":[${std.text.join(args, ",")}]}"
+}
+priv fn reply_of(reply: str) -> Reply fails { remote.Error } {
+    let got = try { members(reply)? } catch { std.json.Bad { .. } => fail remote.Error.Malformed { detail: "the other side did not answer with a reply" } }
+    if got.len() != 1 { fail remote.Error.Malformed { detail: "a reply has one member, and this has ${got.len()}" } }
+    let (name, text) = got[0].clone()
+    if name == "error" { fail value<remote.Error>(text)? }
+    Reply { name, text }
+}
+/// A value of the reply, whose type this side knows.
+pub fn value<T: std.Json>(text: str) -> T fails { remote.Error } {
+    try { std.json.decode<T>(text)? } catch { bad => fail remote.Error.Malformed { detail: "in the answer: ${bad.format()}" } }
+}
+
+/// The same for an operation that doesn't say `fails { remote.Error }`.
+pub fn ask_or_stop(op: str, contract: str, args: Vec<str>) -> Reply needs { remote.Carrier } {
+    try { ask(op, contract, args)? } catch { e => stop("`$op`: $e") }
+}
+pub fn ask_module_or_stop(op: str, contract: str, args: Vec<str>) -> Reply needs { remote.Module } {
+    try { ask_module(op, contract, args)? } catch { e => stop("`$op`: $e") }
+}
+pub fn value_or_stop<T: std.Json>(text: str) -> T {
+    try { value<T>(text)? } catch { e => stop("$e") }
+}
+/// Stops the program. JavaScript output says why.
+priv fn stop<T>(why: str) -> T requires false { stop(why) }
+
+// The far side.
+
+/// Reads a request made for this version of the service; the failure is the reply to give.
+pub fn open(request: str, contract: str) -> Result<Call, str> {
+    try {
+        let got = members(request)?
+        if got.len() != 3 || got[0].0 != "op" || got[1].0 != "contract" || got[2].0 != "args" { return .Err(broken(remote.Error.Malformed { detail: "not a request" })) }
+        if std.json.decode<str>(got[1].1)? != contract { return .Err(broken(remote.Error.Changed)) }
+        .Ok(Call { op: std.json.decode<str>(got[0].1)?, args: items(got[2].1)? })
+    } catch { bad => .Err(unknown(bad)) }
+}
+pub fn arg<T: std.Json>(c: Call, i: u64) -> T fails { std.json.Bad } {
+    if i >= c.args.len() { fail std.json.Bad { at: 0, expected: "argument ${i + 1} of `${c.op}`", found: .End } }
+    std.json.decode<T>(c.args[i])?
+}
+pub fn ok<T: std.Json>(x: T) -> str { "{\"ok\":${std.json.encode(x)}}" }
+pub fn done() -> str { "{\"ok\":null}" }
+pub fn failed<E: std.Json>(name: str, e: E) -> str { "{\"fails.$name\":${std.json.encode(e)}}" }
+/// The reply to a request that can't be read.
+pub fn unknown(bad: std.json.Bad) -> str { broken(remote.Error.Malformed { detail: "in the request: ${bad.format()}" }) }
+/// The reply to an operation the service doesn't have.
+pub fn missing(c: Call) -> str { broken(remote.Error.Malformed { detail: "no operation `${c.op}`" }) }
+priv fn broken(e: remote.Error) -> str { "{\"error\":${std.json.encode(e)}}" }

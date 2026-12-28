@@ -1,0 +1,71 @@
+/// What every browser gives a page: elements, listeners, timers and storage.
+namespace js
+
+/// Writes a line to the console. A component may, although React can render it twice.
+pub fn log(s: str) { expr("console.log(#0)", pure: true) }
+/// Milliseconds since 1970.
+pub fn now() -> f64 { expr("Date.now()") }
+/// A number from 0 up to 1.
+pub fn random() -> f64 { expr("Math.random()") }
+
+/// An element of the page, or the window or document itself.
+@derive(Copy)
+pub struct Node { priv raw: u32 }
+
+pub fn window() -> Node { expr("window") }
+pub fn document() -> Node { expr("document") }
+/// The element with this id, or nothing.
+pub fn node_by_id(id: str) -> Option<Node> { expr("(document.getElementById(#0) ?? undefined)") }
+/// The first element inside this one that a CSS selector matches.
+pub fn Node.find(n: Node, selector: str) -> Option<Node> { expr("(#0.querySelector(#1) ?? undefined)") }
+pub fn Node.contains(n: Node, other: Node) -> bool { expr("#0.contains(#1)") }
+
+pub fn Node.focus(n: Node) { expr("#0.focus()") }
+pub fn Node.blur(n: Node) { expr("#0.blur()") }
+pub fn Node.click(n: Node) { expr("#0.click()") }
+/// Selects the text of a field.
+pub fn Node.select(n: Node) { expr("#0.select()") }
+pub fn Node.value(n: Node) -> str { expr("#0.value") }
+pub fn Node.set_value(n: Node, s: str) { expr("#0.value = #1") }
+pub fn Node.scroll_into_view(n: Node) { expr("#0.scrollIntoView()") }
+pub fn Node.scroll_top(n: Node) -> f64 { expr("#0.scrollTop") }
+pub fn Node.set_scroll_top(n: Node, y: f64) { expr("#0.scrollTop = #1") }
+/// Opens and closes a `<dialog>`.
+pub fn Node.show_modal(n: Node) { expr("#0.showModal()") }
+pub fn Node.close(n: Node) { expr("#0.close()") }
+
+/// Where an element is in the window.
+@derive(Copy)
+pub struct Rect { x: f64, y: f64, width: f64, height: f64 }
+pub fn Node.rect(n: Node) -> Rect { expr("#0.getBoundingClientRect()") }
+
+/// Calls `f` on every event of that name, until the function this returns is called.
+pub fn Node.listen(n: Node, event: str, f: (Value) -> ()) -> Fn<fn() -> ()> { expr("((node, name, f) => { node.addEventListener(name, f); return () => node.removeEventListener(name, f); })(#0, #1, #2)") }
+/// Calls `f` once after `ms` milliseconds, or every `ms`, unless the function this returns is
+/// called first.
+pub fn after(ms: u32, f: () -> ()) -> Fn<fn() -> ()> { expr("((ms, f) => { const timer = setTimeout(f, ms); return () => clearTimeout(timer); })(#0, #1)") }
+pub fn every(ms: u32, f: () -> ()) -> Fn<fn() -> ()> { expr("((ms, f) => { const timer = setInterval(f, ms); return () => clearInterval(timer); })(#0, #1)") }
+
+/// What a server answered.
+@derive(Copy)
+pub struct Response { priv raw: u32 }
+/// Asks a server for `url`. It fails when no answer comes; an answer such as 404 is one too, so
+/// look at `Response.ok`. When its task is stopped, the request is too.
+pub fn fetch(url: str) -> Response needs { std.tasks.Tasks } fails { Error } { expr("fetch(#0, { signal: #signal })", wait: true) }
+pub struct Request { method: str = "GET", body: str = unset(), headers: Record<str> = unset() }
+pub fn send(url: str, r: Request) -> Response needs { std.tasks.Tasks } fails { Error } { expr("fetch(#0, { ...#1, signal: #signal })", wait: true) }
+pub fn Response.ok(r: Response) -> bool { expr("#0.ok", pure: true) }
+pub fn Response.status(r: Response) -> u32 { expr("#0.status", pure: true) }
+pub fn Response.text(r: Response) -> str needs { std.tasks.Tasks } fails { Error } { expr("#0.text()", wait: true) }
+pub fn Response.bytes(r: Response) -> Bytes needs { std.tasks.Tasks } fails { Error } { expr("#0.arrayBuffer().then(b => new Uint8Array(b))", wait: true) }
+/// The answer as it arrives, in pieces of any length, as bytes and as text.
+pub fn Response.body(r: Response) -> Stream<Bytes> { expr("(#0.body ?? [])", pure: true) }
+pub fn Response.parts(r: Response) -> Stream<str> { expr("(#0.body?.pipeThrough(new TextDecoderStream()) ?? [])", pure: true) }
+/// The answer read as JSON. Nothing checks that it has the shape of a `T`.
+pub fn Response.json<T>(r: Response) -> T needs { std.tasks.Tasks } fails { Error } { expr("#0.json()", wait: true) }
+
+pub fn set_title(s: str) { expr("document.title = #0") }
+/// Text the browser keeps for this site.
+pub fn stored(key: str) -> Option<str> { expr("(localStorage.getItem(#0) ?? undefined)") }
+pub fn store(key: str, value: str) { expr("localStorage.setItem(#0, #1)") }
+pub fn forget(key: str) { expr("localStorage.removeItem(#0)") }

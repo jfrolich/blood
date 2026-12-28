@@ -1,0 +1,11 @@
+/// `remote`: calls a service that runs on the other side of a boundary, such as a Wasm module or a
+/// server, as if it ran here. Values cross as JSON.
+Package {
+    name: "remote"
+    src: "."
+    caps: []
+    batches: [
+        Batch { name: "remote", include: ["pkg/remote/*.blood"], exclude: ["pkg/remote/*_tests.blood"] }
+        Batch { name: "remote-tests", marks: [.Test, .Leaf], include: ["pkg/remote/*_tests.blood"] }
+    ]
+}

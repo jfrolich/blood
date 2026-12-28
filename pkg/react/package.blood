@@ -1,0 +1,11 @@
+/// `react`: React function components, hooks and elements for `blood build --emit js`. Components
+/// compile to ordinary React components, so npm component libraries work with one-line bindings.
+Package {
+    name: "react"
+    src: "."
+    caps: []
+    deps: [Dep { name: "js" }]
+    batches: [
+        Batch { name: "react", include: ["pkg/react/*.blood"] }
+    ]
+}

@@ -1,0 +1,66 @@
+/// Calls a service through both ends that `@derive(remote.Api)` writes, with nothing but JSON text
+/// between them.
+namespace remote.tests
+
+@derive(std.Json, Eq, Show)
+priv struct Hit { word: str, count: u64 }
+@derive(std.Json, Eq, Show)
+priv struct Empty { at: str }
+@derive(std.Json, Eq, Show)
+priv enum Odd { Big { n: u64 }, Named(str, u32), Plain }
+
+@derive(remote.Api)
+priv service Words {
+    fn top(text: str, limit: u32) -> Vec<Hit> fails { Empty, remote.Error }
+    fn many(n: u64) -> Option<u64> fails { Empty, Odd, remote.Error }
+    fn quiet(xs: Vec<Hit>) fails { remote.Error }
+}
+priv layer Here: Words {
+    fn top(text: str, limit: u32) -> Vec<Hit> fails { Empty, remote.Error } {
+        if text.is_empty() { fail Empty { at: "\"q\" \\ ☆" } }
+        [Hit { word: text.clone(), count: limit.to_u64() }]
+    }
+    fn many(n: u64) -> Option<u64> fails { Empty, Odd, remote.Error } {
+        match n {
+            0 => fail Odd.Big { n: std.u64.MAX }
+            1 => fail Odd.Named("x,]}", 7)
+            2 => fail Odd.Plain
+            3 => .None
+            _ => .Some(n)
+        }
+    }
+    fn quiet(xs: Vec<Hit>) fails { remote.Error } { if xs.len() > 1 { fail remote.Error.Unreachable { detail: "mine" } } }
+}
+/// Hands the far end the request, with `was` in it replaced by `now`.
+priv layer Wire(was: str, now: str): remote.Module, remote.Carrier {
+    fn call(request: str) -> str fails { remote.Error } { provide { Here } { Words.answer(if was.is_empty() { request.clone() } else { request.replace(was, now) }) } }
+    fn carry(request: str) -> str fails { remote.Error } { provide { Here } { Words.answer(if was.is_empty() { request.clone() } else { request.replace(was, now) }) } }
+}
+
+priv fn refused(xs: Vec<Hit>) -> Option<remote.Error> needs { Words } { try { Words.quiet(xs)?; .None } catch { e => .Some(e) } }
+
+priv fn every_case() needs { Words } fails { Empty, Odd, remote.Error } {
+    assert Words.top("héé \"☆\" \\", 4)? == [Hit { word: "héé \"☆\" \\", count: 4 }]
+    assert (try { Words.top("", 1)?; "" } catch { Empty { at } => at, _ => ? }) == "\"q\" \\ ☆"
+    // Each failure arrives as the variant it was, with its fields.
+    let odd = [try { let _ = Words.many(n)?; Option<Odd>.None } catch { Odd.Big { n } => Option<Odd>.Some(.Big { n }), Odd.Named(a, b) => .Some(.Named(a, b)), Odd.Plain => .Some(.Plain), _ => ? } for n in 0u64..5]
+    assert odd == [.Some(.Big { n: std.u64.MAX }), .Some(.Named("x,]}", 7)), .Some(.Plain), .None, .None]
+    assert Words.many(3)? == .None
+    assert Words.many(9)? == .Some(9)
+    let hit = Hit { word: "a", count: 1 }
+    assert refused([hit.clone()]) is .None
+    assert refused([hit.clone(), hit]) == .Some(.Unreachable { detail: "mine" })
+}
+
+test "remote: a call through either near end gives what the service gives" {
+    provide { Here } { every_case()? }
+    provide { Wire("", ""), Words.Wasm } { every_case()? }
+    provide { Wire("", ""), Words.Remote } { every_case()? }
+}
+
+test "remote: the far end turns away a request from another version, and one it can't read" {
+    provide { Wire("\"contract\":\"", "\"contract\":\"1"), Words.Remote } { assert refused([]) == .Some(.Changed) }
+    provide { Wire("\"count\":1", "\"count\":-1"), Words.Remote } { assert refused([Hit { word: "a", count: 1 }]) is .Some(.Malformed { .. }) }
+    provide { Wire("\"quiet\"", "\"loud\""), Words.Remote } { assert refused([]) is .Some(.Malformed { .. }) }
+    provide { Wire("{", "nope"), Words.Remote } { assert refused([]) is .Some(.Malformed { .. }) }
+}

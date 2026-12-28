@@ -1,0 +1,54 @@
+/// One service, called the same way wherever its work runs.
+///
+/// ```blood
+/// @derive(remote.Api)
+/// pub service Words {
+///     fn top(text: str, limit: u32) -> Vec<Hit> fails { Empty }
+/// }
+/// ```
+///
+/// The derive writes both ends. `Words.answer(request)` is the far one: it reads a request, calls the
+/// `Words` provided there and gives the reply. The near one is a layer whose operations each write a
+/// request and send it: `Words.Wasm` to a [[Module]], which answers at once, and `Words.Remote` to a
+/// [[Carrier]], such as a server, which may wait.
+///
+/// Every value that crosses needs `std.Json`, so a callback or a handle can't. The reader on each side
+/// checks every field, and a failure in the operation's `fails` arrives as itself, with its fields.
+///
+/// Both ends also carry a number made from the operations and all their types. When the two were built
+/// from different versions of the service, a call fails with `Error.Changed` before anything runs.
+namespace remote
+
+/// The other side in the same program, which answers before the call returns. Requests and replies are
+/// JSON text.
+pub service Module {
+    fn call(request: str) -> str fails { Error }
+}
+/// Takes a request to where the work runs and brings its reply back.
+pub service Carrier {
+    fn carry(request: str) -> str fails { Error }
+}
+
+/// Why a call didn't happen, or its answer couldn't be used. An operation that says `fails { remote.Error }`
+/// gives it to its caller; one that doesn't stops the program instead, so say it for a server.
+@derive(Eq, Show, std.Json)
+pub enum Error {
+    /// The other side couldn't be reached, or stopped before it answered.
+    Unreachable { detail: str },
+    /// The other side was built from another version of the service.
+    Changed,
+    /// A request or an answer didn't have the shape its type says.
+    Malformed { detail: str },
+}
+
+@deriver(
+    remote.internal.derive_api,
+    outputs: ["layer {T}.Wasm", "layer {T}.Remote", "fn {T}.answer"],
+    uses: [
+        Module, Carrier, Error, std.Result, remote.internal.Reply, remote.internal.text,
+        remote.internal.ask, remote.internal.ask_or_stop, remote.internal.ask_module, remote.internal.ask_module_or_stop,
+        remote.internal.value, remote.internal.value_or_stop, remote.internal.open, remote.internal.arg, remote.internal.ok,
+        remote.internal.done, remote.internal.failed, remote.internal.unknown, remote.internal.missing,
+    ],
+)
+pub trait Api {}

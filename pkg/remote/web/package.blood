@@ -1,0 +1,10 @@
+/// `remote.web`: how a page reaches the other side: a Wasm module it loaded, or a server.
+Package {
+    name: "remote.web"
+    src: "."
+    caps: []
+    deps: [Dep { name: "remote" }, Dep { name: "js" }]
+    batches: [
+        Batch { name: "remote.web", include: ["pkg/remote/web/*.blood"] }
+    ]
+}

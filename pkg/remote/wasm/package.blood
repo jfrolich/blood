@@ -1,0 +1,10 @@
+/// `remote.wasm`: the far end of a service that runs as a Wasm module.
+Package {
+    name: "remote.wasm"
+    src: "."
+    caps: []
+    ffi: Ffi { symbols: ["blood_reply"], common: Link { ld_flags: ["--allow-undefined"] } }
+    batches: [
+        Batch { name: "remote.wasm", include: ["pkg/remote/wasm/*.blood"] }
+    ]
+}

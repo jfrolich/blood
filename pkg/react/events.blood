@@ -1,0 +1,101 @@
+/// Browser events, and the functions elements call with them.
+namespace react
+
+/// An event of the kind `K`, which says what can be asked of it: only a keyboard event has a key.
+@derive(Copy)
+pub struct Event<K = Plain> { priv raw: u32 }
+
+/// Every event, and the kinds that know more.
+@derive(Copy) pub struct Plain {}
+@derive(Copy) pub struct Mouse {}
+@derive(Copy) pub struct Pointer {}
+@derive(Copy) pub struct Drag {}
+@derive(Copy) pub struct Wheel {}
+@derive(Copy) pub struct Touch {}
+@derive(Copy) pub struct Keyboard {}
+@derive(Copy) pub struct Change {}
+@derive(Copy) pub struct Submit {}
+@derive(Copy) pub struct Focus {}
+@derive(Copy) pub struct Clipboard {}
+@derive(Copy) pub struct Composition {}
+@derive(Copy) pub struct Animation {}
+@derive(Copy) pub struct Transition {}
+@derive(Copy) pub struct Toggle {}
+
+/// The kinds that happen at a point of the screen.
+pub trait Pointing {}
+impl Pointing for Mouse {}
+impl Pointing for Pointer {}
+impl Pointing for Drag {}
+impl Pointing for Wheel {}
+/// The kinds that know which modifier keys are down.
+pub trait Modified {}
+impl Modified for Mouse {}
+impl Modified for Pointer {}
+impl Modified for Drag {}
+impl Modified for Wheel {}
+impl Modified for Touch {}
+impl Modified for Keyboard {}
+
+/// A function an element calls with its event.
+pub fn on<K>(f: (Event<K>) -> ()) -> js.Fn<fn(Event<K>) -> ()> { js.expr("#0") }
+
+/// Stops the browser's own reaction, such as a form loading a page.
+pub fn Event.prevent_default<K>(e: Event<K>) { js.expr("#0.preventDefault()") }
+/// Keeps the event from the elements around this one.
+pub fn Event.stop_propagation<K>(e: Event<K>) { js.expr("#0.stopPropagation()") }
+pub fn Event.default_prevented<K>(e: Event<K>) -> bool { js.expr("#0.defaultPrevented", pure: true) }
+/// The element the event happened on, and the one whose handler runs.
+pub fn Event.target<K>(e: Event<K>) -> js.Node { js.expr("#0.target", pure: true) }
+pub fn Event.current_target<K>(e: Event<K>) -> js.Node { js.expr("#0.currentTarget", pure: true) }
+pub fn Event.time_stamp<K>(e: Event<K>) -> f64 { js.expr("#0.timeStamp", pure: true) }
+
+/// The text of the field that changed.
+pub fn Event.value(e: Event<Change>) -> str { js.expr("#0.target.value", pure: true) }
+/// Whether the box that changed is checked.
+pub fn Event.checked(e: Event<Change>) -> bool { js.expr("#0.target.checked", pure: true) }
+/// The files someone chose in a file field.
+pub fn Event.files(e: Event<Change>) -> Vec<js.Value> { js.expr("Array.from(#0.target.files ?? [])", pure: true) }
+/// What the fields of the submitted form hold.
+pub fn Event.form(e: Event<Submit>) -> FormData { js.expr("new FormData(#0.currentTarget)", pure: true) }
+
+/// The key pressed, `"Enter"`, and where it is on the keyboard, `"KeyA"`.
+pub fn Event.key(e: Event<Keyboard>) -> str { js.expr("#0.key", pure: true) }
+pub fn Event.code(e: Event<Keyboard>) -> str { js.expr("#0.code", pure: true) }
+pub fn Event.repeat(e: Event<Keyboard>) -> bool { js.expr("#0.repeat", pure: true) }
+
+pub fn Event.alt_key<K: Modified>(e: Event<K>) -> bool { js.expr("#0.altKey", pure: true) }
+pub fn Event.ctrl_key<K: Modified>(e: Event<K>) -> bool { js.expr("#0.ctrlKey", pure: true) }
+pub fn Event.meta_key<K: Modified>(e: Event<K>) -> bool { js.expr("#0.metaKey", pure: true) }
+pub fn Event.shift_key<K: Modified>(e: Event<K>) -> bool { js.expr("#0.shiftKey", pure: true) }
+
+/// Where the pointer is in the window, and in the page.
+pub fn Event.client_x<K: Pointing>(e: Event<K>) -> f64 { js.expr("#0.clientX", pure: true) }
+pub fn Event.client_y<K: Pointing>(e: Event<K>) -> f64 { js.expr("#0.clientY", pure: true) }
+pub fn Event.page_x<K: Pointing>(e: Event<K>) -> f64 { js.expr("#0.pageX", pure: true) }
+pub fn Event.page_y<K: Pointing>(e: Event<K>) -> f64 { js.expr("#0.pageY", pure: true) }
+/// The button that changed: 0 is the main one.
+pub fn Event.button<K: Pointing>(e: Event<K>) -> i32 { js.expr("#0.button", pure: true) }
+pub fn Event.pointer_id(e: Event<Pointer>) -> i32 { js.expr("#0.pointerId", pure: true) }
+/// `"mouse"`, `"pen"` or `"touch"`.
+pub fn Event.pointer_type(e: Event<Pointer>) -> str { js.expr("#0.pointerType", pure: true) }
+pub fn Event.pressure(e: Event<Pointer>) -> f64 { js.expr("#0.pressure", pure: true) }
+pub fn Event.delta_x(e: Event<Wheel>) -> f64 { js.expr("#0.deltaX", pure: true) }
+pub fn Event.delta_y(e: Event<Wheel>) -> f64 { js.expr("#0.deltaY", pure: true) }
+
+/// Text a drag carries, by its type, `"text/plain"`.
+pub fn Event.dragged(e: Event<Drag>, kind: str) -> str { js.expr("#0.dataTransfer.getData(#1)", pure: true) }
+pub fn Event.carry(e: Event<Drag>, kind: str, text: str) { js.expr("#0.dataTransfer.setData(#1, #2)") }
+pub fn Event.pasted(e: Event<Clipboard>) -> str { js.expr("#0.clipboardData.getData('text')", pure: true) }
+pub fn Event.animation_name(e: Event<Animation>) -> str { js.expr("#0.animationName", pure: true) }
+pub fn Event.property_name(e: Event<Transition>) -> str { js.expr("#0.propertyName", pure: true) }
+/// Whether what was toggled is open now.
+pub fn Event.is_open(e: Event<Toggle>) -> bool { js.expr("(#0.newState === 'open')", pure: true) }
+
+/// What the fields of a form hold.
+@derive(Copy)
+pub struct FormData { priv raw: u32 }
+/// The text of a field by its `name`, or nothing when the form has no such field.
+pub fn FormData.text(d: FormData, name: str) -> Option<str> { js.expr("(#0.get(#1) ?? undefined)", pure: true) }
+pub fn FormData.texts(d: FormData, name: str) -> Vec<str> { js.expr("#0.getAll(#1)", pure: true) }
+pub fn FormData.has(d: FormData, name: str) -> bool { js.expr("#0.has(#1)", pure: true) }

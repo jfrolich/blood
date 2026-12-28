@@ -1,0 +1,82 @@
+/// What JavaScript loops over, both ways: Blood reads the items of an iterable or a stream, and makes
+/// one with a block that gives items as they are asked for.
+///
+/// ```blood
+/// for x in map.keys().iter() { total += x }
+/// response.parts().each { text => answer.push(text) }?
+///
+/// pub fn squares(n: u32) -> js.Iterable<u32> { js.generator { out => for i in 0..n { out.give(i * i) } } }
+/// ```
+///
+/// The block of a `generator` or a `stream` stops at `give` until the next item is wanted. When
+/// JavaScript wants no more, it ends there and runs its `defer`.
+namespace js
+
+/// Something JavaScript can loop over: an array, a `Set`, a generator.
+@derive(Copy)
+pub struct Iterable<T> { priv raw: u32 }
+/// The items of a list, for a library that takes any iterable.
+pub fn Iterable.of<T>(move xs: Vec<T>) -> Iterable<T> { expr("#0", pure: true) }
+/// The items one by one, for a `for` loop, which also tells the iterable when it stops early.
+pub fn Iterable.iter<T>(xs: Iterable<T>) -> Cursor<T> { expr("#0[Symbol.iterator]()", pure: true) }
+
+/// A place among the items of an iterable.
+pub struct Cursor<T> { priv raw: u32 }
+// Only the cursor changes, which belongs to the loop, so a component may.
+priv fn step<T>(c: Cursor<T>) -> Option<T> { expr("$$.step(#0.next())", pure: true) }
+impl<T> std.Iter<T> for Cursor<T> { fn next(mut s: Self) -> Option<T> { step(s) } }
+/// Says that no more items are wanted. A `for` loop does so itself.
+pub fn Cursor.leave<T>(move c: Cursor<T>) { expr("#0.return?.()") }
+
+/// Something whose items each come later: an async generator, a `ReadableStream`.
+@derive(Copy)
+pub struct Stream<T> { priv raw: u32 }
+/// Runs `f` for every item, one after the other. When it fails, or its task is stopped, the stream is told that no more
+/// items are wanted.
+pub fn Stream.each<T>(s: Stream<T>, f: |T| -> () fails E) needs { std.tasks.Tasks } fails { Error, E } {
+    let r = s.reader()
+    defer r.leave()
+    while r.next()? is .Some(x) { f(x)? }
+}
+/// Items one at a time, for a loop that may end early or reads several streams. Its reader is
+/// left with `defer r.leave()`.
+pub fn Stream.reader<T>(s: Stream<T>) -> Reader<T> { expr("$$.reader(#0)") }
+@derive(Copy)
+pub struct Reader<T> { priv raw: u32 }
+/// Waits for the next item, or `None` at the end.
+pub fn Reader.next<T>(r: Reader<T>) -> Option<T> needs { std.tasks.Tasks } fails { Error } { expr("#0.next()", wait: true) }
+/// Says that no more items are wanted, and waits until the stream has cleaned up.
+pub fn Reader.leave<T>(r: Reader<T>) needs { std.tasks.Tasks } { expr("#0.leave()", wait: true) }
+
+/// What the block of a `stream` gives its items to.
+@derive(Copy)
+pub struct Out<T> { priv raw: u32 }
+/// Hands over an item, and waits until the one after it is wanted.
+pub fn Out.give<T>(out: Out<T>, move x: T) needs { std.tasks.Tasks } { expr("#0.give(#1)", wait: true) }
+/// A stream of what `f` gives, which may wait in between. `f` runs anew for every reader.
+pub fn stream<T>(f: (Out<T>) -> ()) -> Stream<T> { expr("$$.stream(#0)", pure: true) }
+
+/// What the block of a `generator` gives its items to.
+@derive(Copy)
+pub struct Yield<T> { priv raw: u32 }
+/// Hands over an item, and goes on when the one after it is wanted.
+pub fn Yield.give<T>(out: Yield<T>, move x: T) { expr("#1", yields: true) }
+/// An iterable of what `f` gives. `f` runs anew for every loop, and can't wait: that is a `stream`.
+pub fn generator<T>(f: (Yield<T>) -> ()) -> Iterable<T> { expr("$$.generator(#0)", pure: true) }
+
+/// A generator that a library runs, such as a saga, and what it returns at the end.
+///
+/// What such a function asks of the library is a binding with `yields: true`. A call to one yields
+/// what the JavaScript gives, and is worth what the library sends back:
+///
+/// ```blood
+/// pub fn call<A, R>(f: js.Fn<fn(A) -> js.Promise<R>>, a: A) -> R fails { js.Error } {
+///     js.import("redux-saga/effects", "call", yields: true)
+/// }
+/// ```
+@derive(Copy)
+pub struct Generator<R> { priv raw: u32 }
+/// A callback that yields, for a library that takes a `function*`.
+pub fn answer_yielding<A, R>(f: |A| -> R) -> Fn<fn(A) -> Generator<R>> { expr("#0", pure: true) }
+/// The same without an argument.
+pub fn getter_yielding<R>(f: () -> R) -> Fn<fn() -> Generator<R>> { expr("#0", pure: true) }

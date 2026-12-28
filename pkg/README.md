@@ -98,6 +98,8 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `terminal`: terminal screens, input decoding and drawing, under `tui`
 - `vt`: a terminal emulator without a window
 - `pty`: starts programs in a pseudo-terminal
+- `js`, `js.bind`, `react` (early): npm and React (`--emit js`)
+- `remote`, `remote.wasm`, `remote.web`, `remote.server` (early): calls Wasm or a server
 - `ui.inbox`, `ui.inbox.darwin`: bring background results to the UI thread
 - `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`: the parts `ui` and `tui` are built from
 
