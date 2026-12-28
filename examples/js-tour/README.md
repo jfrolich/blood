@@ -1,6 +1,6 @@
 # A tour of Blood in JavaScript
 
-The page at <https://blood-react.jaap-1cb.workers.dev>: what `blood build --emit js` makes of Blood,
+The page at <https://blood.submodule.nl>: what `blood build --emit js` makes of Blood,
 from plain functions to React components, with every example running. The page is written in Blood, and so is its server.
 
 | Folder | What it is |
@@ -25,7 +25,7 @@ npm run build    # bundles, and writes the page into index.html
 npm run serve    # the page and its server on http://localhost:8787
 ```
 
-`npx wrangler deploy` publishes it to the Cloudflare account you are signed in to.
+`npx wrangler deploy` publishes it to the address in `web/wrangler.jsonc`. For your own Cloudflare account, change or remove `routes` there.
 
 The first build from the root checks the whole repository. An unoptimized compiler (`blood build --dev`)
 hadn't finished that after a quarter of an hour. Later builds check only what changed.
