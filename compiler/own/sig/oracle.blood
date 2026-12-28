@@ -38,7 +38,7 @@ priv fn build_callee_oracle_in(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row:
 }
 
 priv fn build_callee_oracle_in_caps(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut domains: BodyDomains, slot_sigs: Vec<Option<blood.FactsSig>>, self_sig: Option<blood.FactsSig>, group_sigs: Vec<Option<blood.FactsSig>>, cap_formal: Vec<bool>) -> CalleeOracle fails { blood.Unsupported } {
-    let cl_tbl = if g.closures.rows.len() != 0 { g } else { owner }
+    let cl_tbl: view blood.cfg.Cfg = if g.closures.rows.len() != 0 { g } else { owner }
     let seen: Vec<u8> = []
     let type_memo = type_memo_new()
     build_callee_oracle_rec(g, owner, cl_tbl, self_row, env, mut domains, slot_sigs, self_sig, group_sigs, cap_formal, mut seen, mut type_memo, false)?

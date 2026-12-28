@@ -633,6 +633,21 @@ priv fn build_body_domains_from(g: blood.cfg.Cfg, env: blood.Sigs, callee_sigs: 
     build_body_domains_with_memo(g, env, callee_sigs, known, mut m)?
 }
 
+/// The domains of `body`, a closure of `g`. A closure keeps the type table of the function it is
+/// written in, as long as that was when the closure was made. A row of `type_own` depends on the
+/// rows of the table up to it, `env` and the grants alone, so where these agree `body` takes the
+/// answers `domains` holds for `g`.
+priv fn build_closure_domains(g: blood.cfg.Cfg, domains: BodyDomains, body: blood.cfg.Cfg, env: blood.Sigs, callee_sigs: Vec<Option<blood.FactsSig>>) -> BodyDomains fails { blood.Unsupported } {
+    let n = body.types.nodes.len()
+    let same = n <= g.types.nodes.len() && (for i in 0..n { if body.types.nodes[i] != g.types.nodes[i] { break false } } else { true }) && {
+        let ours = type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params)
+        let its = type_grants(body.header.hash, body.types, env, body.evidence, body.header.linear_params)
+        ours.copy_params == its.copy_params && ours.clone_params == its.clone_params && ours.linear_params == its.linear_params
+    }
+    if same { return build_body_domains_from(body, env, callee_sigs, domains.type_own)? }
+    build_body_domains_from(body, env, callee_sigs, [])?
+}
+
 priv fn build_body_domains_with_memo(g: blood.cfg.Cfg, env: blood.Sigs, callee_sigs: Vec<Option<blood.FactsSig>>, known: Vec<TypeOwn>, mut m: TypeMemo) -> BodyDomains fails { blood.Unsupported } {
     let grants = type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params)
     let nt = g.types.nodes.len()
