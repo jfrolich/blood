@@ -606,6 +606,9 @@ priv fn qv2_lazy_ensure_paths(mut lazy: Qv2LazySites, program: blood.drive_core.
     true
 }
 
+/// Load the pages of the files that declare `need`. A page holds every definition of its file that
+/// has a source text, so a name still missing from `sites` afterwards has none: a companion that
+/// `@derive(std.SoA)` generates, for example. A full rebind would not find one either.
 priv fn qv2_lazy_ensure(mut lazy: Qv2LazySites, program: blood.drive_core.PkgProgram, digests: [blood_core.ContentDigest], need: Set<blood_core.DefName>, mut sites: ImportSites) -> bool needs { std.sys.Fs } {
     if !lazy.active || need.len() == 0 { return true }
     let missing: Vec<blood_core.DefName> = Vec.with_capacity(need.len())
@@ -620,15 +623,13 @@ priv fn qv2_lazy_ensure(mut lazy: Qv2LazySites, program: blood.drive_core.PkgPro
     let .Some(map) = lazy.paths else { return false }
     for name in missing {
         let .Some(p) = map.get_view(name) else { return false }
-        if lazy.loaded.contains(p) || !lazy.files.contains(p) { return false }
+        if lazy.loaded.contains(p) { continue }
+        if !lazy.files.contains(p) { return false }
         let _ = want.insert_str_view(p)
     }
-    if want.len() == 0 { return false }
+    if want.len() == 0 { return true }
     if !checkout_text_load_paths(lazy.dir, lazy.policy, lazy.catalog, lazy.files, want, mut sites) { return false }
     for p in want.items_view() { let _ = lazy.loaded.insert_str_view(p) }
-    for name in missing {
-        if !sites.names.contains(name) { return false }
-    }
     true
 }
 

@@ -5670,7 +5670,7 @@ priv fn qv2_lazy_two_program() -> blood.drive_core.PkgProgram {
     }
 }
 
-test "qv2_lazy_ensure rejects missing directory entries, absent files, and definitions omitted from loaded pages" {
+test "qv2_lazy_ensure rejects missing directory entries and absent files, and accepts definitions without a source text" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs } {
             std.sys.Fs.make_dir_all("/cache")?
@@ -5703,17 +5703,19 @@ test "qv2_lazy_ensure rejects missing directory entries, absent files, and defin
             let _ = need_orphan.insert(ct_name("orphan"))
             assert !qv2_lazy_ensure(mut lazy, program, digests.view_of(), need_orphan, mut sites)
 
-            // 3. Page loads and supplies `first`, but omits `ghost`: fails closed.
+            // 3. Page loads and supplies `first`; `ghost` has no text in its own file, so no full
+            // rebind of the checkout can supply one.
             let need_ghost = Set.new<blood_core.DefName>()
             let _ = need_ghost.insert(ct_name("first"))
             let _ = need_ghost.insert(ct_name("ghost"))
-            assert !qv2_lazy_ensure(mut lazy, program, digests.view_of(), need_ghost, mut sites)
+            assert qv2_lazy_ensure(mut lazy, program, digests.view_of(), need_ghost, mut sites)
             assert sites.names.contains(ct_name("first")) && !sites.names.contains(ct_name("ghost"))
 
-            // 4. Previously loaded page that still lacks `ghost` continues to fail closed.
+            // 4. A page already loaded is not read again for it.
+            std.sys.Fs.remove(checkout_text_file("/cache", lay, cat_key, "app/first.blood", dig1).path)?
             let need_ghost_again = Set.new<blood_core.DefName>()
             let _ = need_ghost_again.insert(ct_name("ghost"))
-            assert !qv2_lazy_ensure(mut lazy, program, digests.view_of(), need_ghost_again, mut sites)
+            assert qv2_lazy_ensure(mut lazy, program, digests.view_of(), need_ghost_again, mut sites)
 
             // 5. Mounted library definition resolves when `sites.origin is .Mounted`.
             sites.origin = .Mounted
