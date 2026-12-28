@@ -1,0 +1,103 @@
+/// What `blood build --emit js` wrote last. When the check accepts the same checkout again and every
+/// file is still as it was written, there is nothing to print, and each Wasm module is an ordinary
+/// build that finds its own product. After an edit, a module none of whose sources changed isn't
+/// linked again. `BLOOD_RT_NOCACHE=1`, `BLOOD_QUERY_V2_COLD=1`, `BLOOD_VERIFY` and
+/// `BLOOD_NO_VERDICT_CACHE=1` print again.
+namespace blood.drive;
+
+priv const JS_CACHE_TAG: str = "b2.drive.js-output.v1"
+
+priv const JS_WASM_TARGET: str = "wasm32-unknown-unknown"
+
+/// One build: where its record lives, and everything its output depends on.
+@derive(Copy)
+struct JsCacheKey { slot: blood_core.ContentDigest, key: blood_core.ContentDigest }
+
+@derive(bind.Pack)
+priv struct JsCacheEntry { key: blood_core.ContentDigest, text: str, files: Vec<(str, blood_core.ContentDigest)>, wasm: Vec<str> }
+
+priv fn js_cache_file(db: str, k: JsCacheKey) -> CheckoutFile {
+    CheckoutFile { path: "$db/k2-js-cache/${qv2_hex(k.slot)}", limit: blood.store_v2.MAX_FRAME + blood.store_v2.ENVELOPE_OVERHEAD }
+}
+
+/// The key of this build, or none when no accepted checkout says what it reads.
+fn js_cache_key(disk: blood.drive_core.Disk, inv: CliInvocation, root: str, lib: QueryStd, identity: blood.emit.BinaryIdentity, owner: blood.store_v2.Session) -> Option<JsCacheKey> needs { std.os.Libc, std.sys.Fs } {
+    let .BuildJs { entry, out, .. } = inv.cmd else { return .None }
+    if inv.db == "" || !k2_cache_env_ok() { return .None }
+    let seal = (try blood.query.read_index(k2_cache_dir(inv.db), blood.query.IndexKind.BranchGreen)).ok() ?? return .None
+    if seal.pin.fence != owner.owner() || seal.checkout is .None { return .None }
+    let cwd = blood.drive_core.call_cwd() ?? return .None
+    let words: Vec<u8> = []
+    bind.Pack.pack(cwd, mut words.items)
+    bind.Pack.pack(checkout_dir_key(disk, root) ?? root, mut words.items)
+    bind.Pack.pack(inv.branch, mut words.items)
+    bind.Pack.pack(lint_cache_format(inv.format), mut words.items)
+    bind.Pack.pack(entry, mut words.items)
+    bind.Pack.pack(out, mut words.items)
+    let slot = blood_core.digest("b2.drive.js-slot.v1", words)
+    let raw: Vec<u8> = []
+    bind.Pack.pack(slot, mut raw.items)
+    seal_inputs(seal, lib, identity, mut raw)
+    .Some(JsCacheKey { slot, key: blood_core.digest("b2.drive.js-request.v1", raw) })
+}
+
+/// The key of the Wasm module `entry` at `path`: the sources of its package and of those it depends
+/// on, every manifest, and what else a build asks of the host. None when `std/` is part of the
+/// checkout, as then any module may use any of it, and when C code, a library or a linker flag brings in more.
+fn js_wasm_key(mut disk: blood.drive_core.Disk, inv: CliInvocation, read: Qv2Read, lib: QueryStd, identity: blood.emit.BinaryIdentity, entry: str, path: str) -> Option<JsCacheKey> needs { std.os.Libc, std.sys.Fs } {
+    if inv.db == "" || !k2_cache_env_ok() || !read.mounted_std { return .None }
+    let program = read.program
+    let .Ok(at) = qv2_b2b_entry(read.decls.view_of(), entry) else { return .None }
+    let home = read.decls[at].path.clone()
+    let resolver = blood.drive_core.PkgNativeResolver.new(read.root, .None)
+    let native = (try resolver.resolve(mut disk, home, JS_WASM_TARGET, false)).ok() ?? return .None
+    // `--allow-undefined` is how a module imports from the page. Another flag can name a file.
+    native.ld_flags.retain { f => f != "--allow-undefined" }
+    if native.has_native_code() { return .None }
+    let reached: Vec<blood.PackageId> = [blood.ingest.pkg_id_of_path(program.pkgs, home)]
+    let k: u64 = 0
+    while k < reached.len() {
+        for (from, to) in program.dependencies { if from == reached[k] && !reached.contains(to) { reached.push(to) } }
+        k += 1
+    }
+    let raw: Vec<u8> = []
+    library_inputs(lib, identity, mut raw)
+    bind.Pack.pack(entry, mut raw.items)
+    for knob in BUILD_PRODUCT_ENV_KNOBS { bind.Pack.pack(blood.drive_core.env_text(knob), mut raw.items) }
+    for f in program.files {
+        if f.is_test || !reached.contains(blood.ingest.pkg_id_of_path(program.pkgs, f.path)) { continue }
+        bind.Pack.pack(f.path, mut raw.items)
+        bind.Pack.pack(read.observed.get_cloned(f.path) ?? return .None, mut raw.items)
+    }
+    let manifests: Vec<str> = ["workspace.blood", "package.lock"]
+    for dir in program.member_dirs { manifests.push("$dir/package.blood") }
+    for file in manifests { bind.Pack.pack((try std.sys.Fs.read("${read.root}/$file")).ok(), mut raw.items) }
+    let words: Vec<u8> = []
+    bind.Pack.pack(blood.drive_core.call_cwd() ?? return .None, mut words.items)
+    bind.Pack.pack(path, mut words.items)
+    .Some(JsCacheKey { slot: blood_core.digest("b2.drive.js-wasm-slot.v1", words), key: blood_core.digest("b2.drive.js-wasm.v1", raw) })
+}
+
+/// What the build of `k` said and the entries of its Wasm modules, when all it wrote is still there.
+fn js_cache_read(db: str, k: JsCacheKey) -> Option<(blood.diag.Rendered, Vec<str>)> needs { std.sys.Fs } {
+    let raw = js_cache_file(db, k).read() ?? return .None
+    let held = blood.store_v2.open_envelope<JsCacheEntry>(JS_CACHE_TAG, raw.view_of()) ?? return .None
+    if held.key != k.key { return .None }
+    for (path, digest) in held.files {
+        let now = std.sys.Fs.read(path) ?? return .None
+        if blood_core.input_digest(now) != digest { return .None }
+    }
+    .Some((blood.diag.Rendered { text: held.text, code: 0u8 }, held.wasm))
+}
+
+/// Keeps what the build of `k` wrote. A failed write costs a later miss.
+fn js_cache_write(db: str, k: JsCacheKey, text: str, paths: Vec<str>, wasm: Vec<str>) needs { std.sys.Fs } {
+    let files: Vec<(str, blood_core.ContentDigest)> = []
+    for path in paths {
+        let now = std.sys.Fs.read(path) ?? return
+        files.push((path.clone(), blood_core.input_digest(now)))
+    }
+    std.sys.Fs.make_dir_all("$db/k2-js-cache") ?? return
+    let bytes = blood_core.packed(JsCacheEntry { key: k.key, text: text.clone(), files, wasm: wasm.clone() })
+    let _ = js_cache_file(db, k).save(blood.store_v2.envelope(JS_CACHE_TAG, bytes.view_of()))
+}

@@ -1,0 +1,77 @@
+/// `blood build --emit js` prints again exactly when something it reads or wrote has changed.
+namespace blood.drive;
+
+/// One build as `js_once` runs it: what it made, or nothing when the last one still holds.
+priv fn jc_build(root: str, inv: CliInvocation, id: blood.emit.BinaryIdentity) -> (blood.diag.Rendered, JsMade) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    blood.dev_x64.enable_test_host_override()
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    let made = JsMade {}
+    let said = exec_js_v2(inv, root, mut lib, id, mut made, mut prof)?
+    if made.key is .Some(k) && said.code == 0u8 { js_cache_write(inv.db, k, said.text, made.files, []) }
+    (said, made)
+}
+
+test "blood build --emit js prints nothing when neither the sources nor the output changed" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "js-cache")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "lib.blood", "namespace app;\npub fn first(a: u32, b: u32) -> u32 { a }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 3, b: 1, c: 4, d: 61 }, "")?
+        let inv = b2b_inv("$dir/db", Command.BuildJs { entry: "app", out: "$dir/out" })
+        let (cold, wrote) = jc_build(root, inv, id)?
+        let text = b2b_read("$dir/out", "app.js")
+        assert cold.code == 0u8 && wrote.files.len() > 0 && text.contains("return a")
+
+        let (same, nothing) = jc_build(root, inv, id)?
+        assert same.text == cold.text && nothing.files.len() == 0
+
+        // A file someone else changed or removed is written again.
+        b2b_put("$dir/out", "app.js", "// mine\n")
+        let _ = jc_build(root, inv, id)?
+        assert b2b_read("$dir/out", "app.js") == text
+        std.sys.Fs.remove("$dir/out/app.js")?
+        let _ = jc_build(root, inv, id)?
+        assert b2b_read("$dir/out", "app.js") == text
+
+        // Another directory is another build.
+        let (_, there) = jc_build(root, b2b_inv("$dir/db", Command.BuildJs { entry: "app", out: "$dir/there" }), id)?
+        assert there.files.len() > 0 && b2b_read("$dir/there", "app.js") == text
+
+        b2b_put(root, "lib.blood", "namespace app;\npub fn first(a: u32, b: u32) -> u32 { b }\n")
+        let _ = jc_build(root, inv, id)?
+        assert b2b_read("$dir/out", "app.js").contains("return b")
+    }
+}
+
+test "blood build --emit js gives an impl of std the dictionaries it takes" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "js-maps")?
+        defer { std.os.remove_all(dir) ?? () }
+        b2b_put(dir, "workspace.blood", "Workspace { members: [\"std\", \"app\"] }\n")
+        b2b_put(dir, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+        b2b_put(dir, "std/lib.blood", """
+namespace std;
+pub trait Eq { fn eq(a: Self, b: Self) -> bool }
+pub trait Hash { fn hash(x: Self) -> u64 }
+impl Eq for u32 { fn eq(a: Self, b: Self) -> bool { a == b } }
+impl Hash for u32 { fn hash(x: Self) -> u64 { 1u64 } }
+pub struct Pair<K, V> { key: K, value: V }
+impl<K: Eq + Hash, V: Eq> Eq for Pair<K, V> { fn eq(a: Self, b: Self) -> bool { Eq.eq(a.value, b.value) } }
+""")
+        b2b_put(dir, "app/package.blood", "Package { name: \"app\" }\n")
+        b2b_put(dir, "app/lib.blood", "namespace app;\npub fn same(a: std.Pair<u32, u32>, b: std.Pair<u32, u32>) -> bool { std.Eq.eq(a, b) }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 3, b: 1, c: 4, d: 62 }, "")?
+        let (said, _) = jc_build(dir, b2b_inv("$dir/db", Command.BuildJs { entry: "app", out: "$dir/out" }), id)?
+        assert said.code == 0u8
+        // The one for `Hash` is left out, by the caller too, unless someone wrote a `Hash`.
+        assert b2b_read("$dir/out", "std.js").contains("EqForPair = (eq, eq2) =>")
+        assert b2b_read("$dir/out", "app.js").contains("EqForPair($$.eqScalar, $$.eqScalar)")
+    }
+}

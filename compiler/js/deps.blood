@@ -1,0 +1,145 @@
+/// The dependency lists of effects and memos. The compiler knows what a callback reads, so it
+/// writes the list, and it keeps the list steady: an object made during a render is new every
+/// time, so the callback makes its own from what that object was made of.
+namespace blood.js;
+
+pub fn write_deps(mut n: Js, mut vars: Vec<Var>) fails { Refused } {
+    for i in 0..n.kids.len() { write_deps(mut n.kids[i], mut vars)? }
+    if !(n.op is .Seq) || !has_list(n) { return }
+    let out: Vec<Js> = []
+    let moved: Vec<u32> = []
+    for k in mut n.kids {
+        if has_list(k) { fill(mut k, mut out, mut moved, mut vars)? }
+        out.push(std.mem.take(mut k))
+    }
+    // Nothing else may need what the callbacks now make themselves.
+    for back in 0..out.len() {
+        let i = out.len() - 1 - back
+        if out[i].op is .Set && moved.contains(out[i].id) && (for j in 0..out.len() { if j != i && out[j].mentions(out[i].id) > 0 { break false } } else { true }) { out[i] = js_node(.Nothing, []) }
+    }
+    n.kids = out
+}
+priv fn has_list(n: Js) -> bool {
+    if n.op is .Arrow { return false }
+    n.op is .Arr && n.text == READS || n.kids.any { k => has_list(k) }
+}
+
+/// Completes the hook calls in the statement `n`, which runs after `earlier`.
+priv fn fill(mut n: Js, mut earlier: Vec<Js>, mut moved: Vec<u32>, mut vars: Vec<Var>) fails { Refused } {
+    for i in 0..n.kids.len() { if has_list(n.kids[i]) && !(n.kids[i].op is .Arr) { fill(mut n.kids[i], mut earlier, mut moved, mut vars)? } }
+    let last = n.kids.len() - 1
+    if !(n.op is .Call) || !(n.kids[last].op is .Arr && n.kids[last].text == READS) { return }
+    let again = true
+    while again {
+        again = false
+        for v in free_in(n, last) {
+            if vars[v.to_u64()].scalar || !(is_made(js_var(v), earlier)) { continue }
+            let makes = [i for i in 0..earlier.len() if earlier[i].op is .Set | .Unpack && names(earlier[i], v)]
+            let touched = for i in 0..earlier.len() { if !makes.contains(i) && (js_writes(earlier[i]).contains(v) || mutates(earlier[i]) && !(earlier[i].op is .Set | .Unpack) && earlier[i].mentions(v) > 0) { break true } } else { false }
+            if makes.len() != 1 || touched { fail Refused { text: "gives a hook a function that reads `${vars[v.to_u64()].name}`, which is made anew on every render; make it with `react.use_memo`, or in a function of its own" } }
+            for i in 1..last {
+                if n.kids[i].mentions(v) == 0 { continue }
+                if !(n.kids[i].op is .Arrow) { continue }
+                let copy = earlier[makes[0]].clone()
+                renew(mut copy, mut n.kids[i], mut vars)
+                let body: Vec<Js> = [copy]
+                let rest = as_seq(n.kids[i].kids[1].clone())
+                body.append_move(rest.kids)
+                n.kids[i].kids[1] = js_node(.Seq, body)
+            }
+            moved.push(v)
+            again = true
+            break
+        }
+    }
+    let list: Vec<Js> = []
+    for v in free_in(n, last) {
+        if is_event(v, earlier) { continue }
+        let whole = js_var(v)
+        let fields: Vec<Js> = []
+        for i in 1..last { fields_read(n.kids[i], v, mut fields) }
+        if !vars[v.to_u64()].record || fields.contains(whole) { list.push(whole); continue }
+        for f in fields {
+            // `p.onDone()` would pass `p` along as `this`, so React's linter asks for all of `p`.
+            if (for i in 1..last { if calls_field(n.kids[i], f) { break true } } else { false }) {
+                let own = named(mut vars, "_")
+                vars[own.to_u64()] = Var { name: f.text.clone(), kind: .User }
+                earlier.push(js_set(own, f.clone()))
+                for i in 1..last { put_field(mut n.kids[i], f, js_var(own)) }
+                list.push(js_var(own))
+            } else { list.push(f.clone()) }
+        }
+    }
+    n.kids[last] = js_node(.Arr, list)
+}
+
+/// The variables of the function around them that the callbacks of a hook call read, in order.
+priv fn free_in(call: Js, last: u64) -> Vec<u32> {
+    let own: Vec<u32> = []
+    let used: Vec<u32> = []
+    for i in 1..last { bound_in(call.kids[i], mut own); vars_in(call.kids[i], mut used) }
+    [v for v in used if !own.contains(v)]
+}
+priv fn vars_in(n: Js, mut out: Vec<u32>) {
+    if n.op is .Var && !out.contains(n.id) { out.push(n.id) }
+    for k in n.kids { vars_in(k, mut out) }
+}
+/// The variables that `n` itself makes.
+priv fn bound_in(n: Js, mut out: Vec<u32>) {
+    match n.op {
+        .Set | .Catch => out.push(n.id)
+        .Params => for k in n.kids { out.push(k.id) }
+        .For | .ForOf | .Unpack => vars_in(n.kids[0], mut out)
+        _ => ()
+    }
+    for k in n.kids { bound_in(k, mut out) }
+}
+priv fn names(s: Js, v: u32) -> bool { if s.op is .Set { s.id == v } else { s.kids[0].mentions(v) > 0 } }
+
+/// Whether the value is a new object on every render. What a hook gave back is React's to keep.
+priv fn is_made(x: Js, earlier: Vec<Js>) -> bool {
+    match x.op {
+        .Obj | .Arr | .Arrow | .Elem | .Method | .Concat => true
+        .Cond => is_made(x.kids[1], earlier) || is_made(x.kids[2], earlier)
+        .Bin => x.kids.any { k => is_made(k, earlier) }
+        .Get | .At => is_made(x.kids[0], earlier)
+        .Call => if x.text == LAYER { x.kids.any { k => is_made(k, earlier) } } else { x.text != HOOK }
+        .Raw => x.id == 0
+        .Var => for s in earlier { if s.op is .Set | .Unpack && names(s, x.id) { break is_made(s.kids[s.kids.len() - 1], earlier) } } else { false }
+        _ => false
+    }
+}
+/// `useEffectEvent` gives a function that always sees the latest values, and React wants it
+/// left out of the list.
+priv fn is_event(v: u32, earlier: Vec<Js>) -> bool {
+    for s in earlier { if s.op is .Set && s.id == v { break s.kids[0].op is .Call && s.kids[0].kids[0].text == "react\nuseEffectEvent" } } else { false }
+}
+
+/// Gives every variable `made` binds a number of its own, here and in the callback it moves to.
+priv fn renew(mut made: Js, mut into: Js, mut vars: Vec<Var>) {
+    let ids: Vec<u32> = []
+    bound_in(made, mut ids)
+    for id in ids {
+        let fresh = vars.len().to_u32()
+        vars.push(vars[id.to_u64()].clone())
+        rename(mut made, id, fresh)
+        rename(mut into, id, fresh)
+    }
+}
+
+/// Each field of the variable `v` that `n` reads, and `v` itself where `n` uses all of it.
+priv fn fields_read(n: Js, v: u32, mut found: Vec<Js>) {
+    let whole = n.op is .Var && n.id == v
+    if whole || n.op is .Get && n.kids[0].op is .Var && n.kids[0].id == v {
+        if !found.contains(n) { found.push(n.clone()) }
+        return
+    }
+    for k in n.kids { fields_read(k, v, mut found) }
+}
+priv fn calls_field(n: Js, f: Js) -> bool {
+    (n.op is .Call || n.op is .Raw && n.text.starts_with("#0(")) && n.kids.len() > 0 && n.kids[0] == f || n.kids.any { k => calls_field(k, f) }
+}
+priv fn put_field(mut n: Js, f: Js, x: Js) {
+    if n == f { n = x.clone(); return }
+    for k in mut n.kids { put_field(mut k, f, x) }
+}

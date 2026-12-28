@@ -1,0 +1,474 @@
+/// Writes nodes as JavaScript text.
+namespace blood.js;
+
+/// A Blood name as JavaScript spells it: `on_click` is `onClick`. React writes `aria-` attributes
+/// with a dash, and two underscores are a dash anywhere else: `data__state` is `data-state`.
+pub fn js_field(name: str) -> str {
+    if name.starts_with("aria_") {
+        let rest = name[5..name.len()].clone()
+        return "aria-${rest.replace("_", "")}"
+    }
+    // `data__state` is `data-state`, and `data_key` is a prop called `dataKey`.
+    if name.contains("__") { return std.text.join([camel(part) for part in name.split("__")], "-") }
+    // The fields of `Circle(u32)` are numbers.
+    if name.byte(0) <= '9' { "_$name" } else { camel(name) }
+}
+pub fn camel(name: str) -> str {
+    let out: str = ""
+    let up = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '_' && i > 0 && i + 1 < name.len() && name.byte(i + 1) != '_' && !(name.byte(i - 1) == '_') {
+            up = true
+            continue
+        }
+        let one = name[i..i + 1].clone()
+        out.push(if up { one.ascii_upper_str() } else { one })
+        up = false
+    }
+    out
+}
+
+/// Words JavaScript keeps for itself, and globals the output uses.
+priv const RESERVED: str = " arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof undefined var void while with yield Math String Number Object Array NaN Infinity console window document $$ "
+pub fn is_reserved(name: str) -> bool { RESERVED.contains(" $name ") }
+
+priv fn is_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+        if !letter && !(i > 0 && b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+pub fn quoted(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            _ => if c < 32 { out.push("\\u00${hex(c / 16)}${hex(c % 16)}") } else { out.push_scalar(c) }
+        }
+    }
+    out.push("\"")
+    out
+}
+priv fn hex(d: u32) -> str { let i = d.to_u64(); "0123456789abcdef"[i..i + 1].clone() }
+priv fn template_text(s: str) -> str {
+    let q = quoted(s)
+    let inner = q[1..q.len() - 1].clone()
+    inner.replace("\\\"", "\"").replace("`", "\\`").replace("$${", "\\$${")
+}
+
+/// Names for everything a printed definition mentions.
+pub struct Names {
+    vars: Vec<str>
+    defs: view Map<str, str>
+    imports: view Map<str, str>
+    /// Which of the module's source files the definition is from.
+    source: u64 = 0
+}
+
+/// Marks where text from another place of the source starts. `unmark` takes the marks out again
+/// and makes the source map from them. No other text holds these two characters.
+pub fn mark(source: u64, at: u64) -> str { if at == 0 { "" } else { "\u{1}$source $at\u{2}" } }
+priv fn past_marks(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == 1 { while s.byte(i) != 2 { i += 1 }; i += 1 }
+    i
+}
+/// Whether the text without its marks starts with `with`.
+priv fn begins(s: str, with: str) -> bool { s[past_marks(s)..s.len()].starts_with(with) }
+priv fn width(s: str) -> u64 {
+    let n: u64 = 0
+    let hidden = false
+    for i in 0..s.len() {
+        if s.byte(i) == 1 { hidden = true }
+        if !hidden { n += 1 }
+        if s.byte(i) == 2 { hidden = false }
+    }
+    n
+}
+
+priv fn pad(depth: u64) -> str { "  ".repeat(depth) }
+
+/// How tightly each operator binds.
+priv fn binds(op: str) -> u8 {
+    match op {
+        "??" => 3, "||" => 4, "&&" => 5, "|" => 6, "^" => 7, "&" => 8
+        "===" | "!==" | "==" | "!=" => 9
+        "<" | "<=" | ">" | ">=" => 10
+        "<<" | ">>" | ">>>" => 11
+        "+" | "-" => 12
+        _ => 13
+    }
+}
+
+/// `n` as an expression, in parentheses when it binds looser than `min`.
+pub fn expr(names: Names, n: Js, min: u8, depth: u64) -> str {
+    let (text, own): (str, u8) = match n.op {
+        .Lit => (n.text.clone(), if n.text.starts_with("-") { 14u8 } else { 18u8 })
+        .Text => (quoted(n.text), 18u8)
+        .Var => (names.vars[n.id.to_u64()].clone(), 18u8)
+        .Def => (names.defs.lookup(n.text) ?? n.text.clone(), 18u8)
+        .Import => (names.imports.lookup(n.text) ?? n.text.clone(), 18u8)
+        .Rt => ("$$.${n.text}", 18u8)
+        .Call => ("${if n.text == "new" { "new " } else { "" }}${expr(names, n.kids[0], 17, depth)}(${listed(names, n.kids, 1, given_args(n.kids), depth)})", 17u8)
+        .Method => {
+            if n.text == "with" && n.kids.len() == 3 { ("$$.withItem(${list(names, n.kids, 0, depth)})", 17u8) }
+            else { ("${expr(names, n.kids[0], 17, depth)}${mark(names.source, n.at)}${member(n.text)}(${list(names, n.kids, 1, depth)})", 17u8) }
+        }
+        .Get => ("${expr(names, n.kids[0], 17, depth)}${mark(names.source, n.at)}${member(n.text)}", 17u8)
+        .At => {
+            if n.text == "checked" { ("$$.at(${list(names, n.kids, 0, depth)})", 17u8) }
+            else { ("${expr(names, n.kids[0], 17, depth)}[${expr(names, n.kids[1], 2, depth)}]", 17u8) }
+        }
+        .Un => ("${n.text}${expr(names, n.kids[0], 15, depth)}", 14u8)
+        .Bin => {
+            let p = binds(n.text)
+            // JavaScript refuses `??` next to `&&` or `||`.
+            if n.text == "??" { return if min > p { "(${expr(names, n.kids[0], 6, depth)} ?? ${expr(names, n.kids[1], 6, depth)})" } else { "${expr(names, n.kids[0], 6, depth)} ?? ${expr(names, n.kids[1], 6, depth)}" } }
+            // `&&` inside `||` is clear to JavaScript but not to every reader's eye; both group left.
+            ("${expr(names, n.kids[0], p, depth)} ${n.text} ${expr(names, n.kids[1], if n.text == "&&" || n.text == "||" { p } else { p + 1 }, depth)}", p)
+        }
+        .Cond => ("${expr(names, n.kids[0], 4, depth)} ? ${expr(names, n.kids[1], 2, depth)} : ${expr(names, n.kids[2], 2, depth)}", 3u8)
+        .Concat => (template(names, n.kids, depth), 18u8)
+        .ToStr => ("String(${expr(names, n.kids[0], 2, depth)})", 17u8)
+        .Obj => {
+            if n.kids.len() == 0 { ("{}", 18u8) } else {
+                // Functions of several lines, and long lists of fields, take a line each.
+                let acts = n.kids.any { f => f.kids[0].op is .Arrow }
+                // Indenting changes only text of several lines, so nothing long is printed twice.
+                let parts = [field(names, k, if acts { depth + 1 } else { depth }) for k in n.kids]
+                let line = std.text.join(parts, ", ")
+                let breaks = count_lines(line)
+                if acts && parts.len() == 1 && width(line) - breaks * 2 < 100 { ("{ ${field(names, n.kids[0], depth)} }", 18u8) }
+                else if !acts && (width(line) < 100 || breaks > 0) { ("{ $line }", 18u8) }
+                else { ("{\n${std.text.join(["${pad(depth + 1)}$p," for p in parts], "\n")}\n${pad(depth)}}", 18u8) }
+            }
+        }
+        .Spread => ("...${expr(names, n.kids[0], 2, depth)}", 1u8)
+        .Arr => ("[${list(names, n.kids, 0, depth)}]", 18u8)
+        .Arrow => (arrow(names, n, depth), 2u8)
+        .Raw => raw(names, n, depth)
+        .Elem => (element(names, n, depth), 18u8)
+        .Await => ("await ${expr(names, n.kids[0], 14, depth)}", 14u8)
+        .Yield => ("yield${n.text} ${expr(names, n.kids[0], 2, depth)}", 2u8)
+        .Set => ("${names.vars[n.id.to_u64()]} = ${expr(names, n.kids[0], 2, depth)}", 2u8)
+        _ => ("undefined", 18u8)
+    }
+    if n.op is .Call | .Method | .Raw | .Elem | .Get | .At | .Arrow { text = "${mark(names.source, n.at)}$text" }
+    if own < min { "($text)" } else { text }
+}
+priv fn list(names: Names, kids: Vec<Js>, from: u64, depth: u64) -> str { listed(names, kids, from, kids.len(), depth) }
+priv fn listed(names: Names, kids: Vec<Js>, from: u64, to: u64, depth: u64) -> str {
+    if to == from + 1 && kids[from].op is .Elem {
+        let x = expr(names, kids[from], 1, depth + 1)
+        return if x.contains("\n") { "\n${pad(depth + 1)}$x\n${pad(depth)}" } else { x }
+    }
+    let out: str = ""
+    for i in from..to {
+        if i > from { out.push(", ") }
+        if !(kids[i].op is .Nothing) { out.push(expr(names, kids[i], 1, depth)) }
+    }
+    out
+}
+priv fn count_lines(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == '\n' { n += 1 } }
+    n
+}
+/// Where the arguments end, without the ones at the end that were left out.
+priv fn given_args(kids: Vec<Js>) -> u64 {
+    let n = kids.len()
+    while n > 1 && kids[n - 1].is_lit("undefined") { n -= 1 }
+    n
+}
+priv fn member(name: str) -> str { if is_name(name) { ".$name" } else { "[${quoted(name)}]" } }
+priv fn field(names: Names, f: Js, depth: u64) -> str {
+    if f.op is .Spread { return expr(names, f, 1, depth) }
+    let value = expr(names, f.kids[0], 2, depth)
+    if is_name(f.text) { if value == f.text { value } else { "${f.text}: $value" } } else { "${quoted(f.text)}: $value" }
+}
+priv fn template(names: Names, parts: Vec<Js>, depth: u64) -> str {
+    let out: str = "`"
+    for p in parts {
+        match p.op {
+            .Text => out.push(template_text(p.text))
+            .ToStr => out.push("$${${expr(names, p.kids[0], 2, depth)}}")
+            _ => out.push("$${${expr(names, p, 2, depth)}}")
+        }
+    }
+    out.push("`")
+    out
+}
+priv fn arrow(names: Names, n: Js, depth: u64) -> str {
+    if n.text == GENERATOR { return "function* (${list(names, n.kids[0].kids, 0, depth)}) ${if step_count(n.kids[1]) == 0 { "{}" } else { block(names, n.kids[1], depth) }}" }
+    let head = "${if n.text == ASYNC || n.kids[1].waits() { "async " } else { "" }}(${list(names, n.kids[0].kids, 0, depth)}) =>"
+    let body = n.kids[1]
+    if step_count(body) == 1 {
+        let only = first_step(body)
+        if only.op is .Return && only.kids.len() == 1 {
+            let shown = only.kids[0].op is .Elem
+            let x = expr(names, only.kids[0], 2, if shown { depth + 1 } else { depth })
+            // `=> {` would start a body.
+            if begins(x, "{") { return "$head ($x)" }
+            return if shown && x.contains("\n") { "$head (\n${pad(depth + 1)}$x\n${pad(depth)})" } else { "$head $x" }
+        }
+        // The value of a call written for its effect is a value React may misread, as a cleanup.
+        if only.op is .Do | .Set | .Assign { return "$head { ${one_line(names, only, depth)} }" }
+    }
+    if step_count(body) == 0 { return "$head {}" }
+    "$head ${block(names, body, depth)}"
+}
+priv fn one_line(names: Names, n: Js, depth: u64) -> str {
+    let s = statement(names, n, depth)
+    s.trim()
+}
+/// Source a binding wrote, with its operands put in.
+priv fn raw(names: Names, n: Js, depth: u64) -> (str, u8) {
+    let code = n.text.clone()
+    // Parentheses around all of it are for the reader of the binding.
+    while code.starts_with("(") && closes(code, 0) == code.len() - 1 { code = code[1..code.len() - 1].clone() }
+    let own = if code == n.text { loosest(code) } else { std.num.min(loosest(code), 2) }
+    let out: str = ""
+    let i: u64 = 0
+    while i < code.len() {
+        let b = code.byte(i)
+        if b == '#' && i + 1 < code.len() && code.byte(i + 1) >= '0' && code.byte(i + 1) <= '9' {
+            let k = (code.byte(i + 1) - '0').to_u64()
+            let before = code[0..i].trim()
+            let after = code[i + 2..code.len()].trim()
+            // Between commas, brackets or `=` and a `,` an operand stands alone.
+            let open = before.is_empty() || before.ends_with("(") || before.ends_with(",") || before.ends_with("[") || before.ends_with(":") || before.ends_with("...") || before.ends_with("=")
+            let shut = after.is_empty() || after.starts_with(")") || after.starts_with(",") || after.starts_with("]") || after.starts_with("}")
+            let alone = open && shut && code != "#$k"
+            if k < n.kids.len() && out.ends_with("...") && n.kids[k].op is .Obj && n.kids[k].kids.len() > 0 {
+                // `{ ...{ a: 1 }, b }` is `{ a: 1, b }`.
+                out = out[0..out.len() - 3].clone()
+                out.push(std.text.join([field(names, f, depth) for f in n.kids[k].kids], ", "))
+            } else if k < n.kids.len() {
+                let x = expr(names, n.kids[k], if alone { 2 } else { 17 }, depth)
+                // `{ signal: signal }`.
+                if is_name(x) && out.ends_with(" $x: ") { out = out[0..out.len() - 2].clone() } else { out.push(x) }
+            } else { out.push("undefined") }
+            i += 2
+            continue
+        }
+        let end = if b == '"' || b == '\'' || b == '`' { past_quote(code, i) } else { i + 1 }
+        while end < code.len() && !code.is_char_boundary(end) { end += 1 }
+        out.push(code[i..end])
+        i = end
+    }
+    (out, own)
+}
+/// Where the bracket at `i` closes.
+priv fn closes(s: str, i: u64) -> u64 {
+    let nest: u64 = 0
+    let at = i
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == '"' || b == '\'' || b == '`' { at = past_quote(s, at); continue }
+        if b == '(' || b == '[' || b == '{' { nest += 1 }
+        if b == ')' || b == ']' || b == '}' { if nest <= 1 { return at } else { nest -= 1 } }
+        at += 1
+    }
+    at
+}
+priv fn past_quote(s: str, i: u64) -> u64 {
+    let at = i + 1
+    while at < s.len() && s.byte(at) != s.byte(i) { at += if s.byte(at) == '\\' { 2 } else { 1 } }
+    std.num.min(at + 1, s.len())
+}
+/// How tightly the loosest operator outside any bracket binds.
+priv fn loosest(s: str) -> u8 {
+    let out: u8 = 17
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '(' || b == '[' || b == '{' { i = closes(s, i) + 1; continue }
+        if b == '"' || b == '\'' || b == '`' { i = past_quote(s, i); continue }
+        if b == ',' || b == ';' { return 0 }
+        if b == '?' && i + 1 < s.len() && s.byte(i + 1) == '.' { i += 2; continue }
+        if b == '=' || b == '?' { out = std.num.min(out, 2) }
+        if b == '|' || b == '&' || b == '<' || b == '>' || b == '+' || b == '-' || b == '*' || b == '/' || b == '%' || b == '^' || b == '!' || b == '~' { out = std.num.min(out, 3) }
+        if b == ' ' && !(s[0..i] == "new") { out = std.num.min(out, 3) }
+        i += 1
+    }
+    if s.starts_with("async ") || s.starts_with("function") { 2 } else { out }
+}
+
+// JSX.
+
+priv fn element(names: Names, n: Js, depth: u64) -> str {
+    let kind = n.kids[0]
+    let tag = match kind.op {
+        .Text => kind.text.clone()
+        .Nothing => ""
+        _ => expr(names, kind, 17, depth)
+    }
+    let open: str = "<$tag"
+    if !(n.kids[2].op is .Nothing) { open.push(" key=${attribute(names, n.kids[2], depth)}") }
+    let props = n.kids[1]
+    if props.op is .Obj {
+        for f in props.kids {
+            if f.op is .Spread { open.push(" {${expr(names, f, 1, depth)}}"); continue }
+            // A binding's own default is what the library does without the prop.
+            if n.fixed && f.fixed { continue }
+            if f.kids[0].is_lit("true") { open.push(" ${f.text}") } else { open.push(" ${f.text}=${attribute(names, f.kids[0], depth)}") }
+        }
+    } else if !(props.op is .Nothing) { open.push(" {...${expr(names, props, 17, depth)}}") }
+    if n.kids.len() == 3 { return if tag.is_empty() { "<></>" } else { "$open />" } }
+    let kids = [child(names, n.kids[i], depth + 1) for i in 3..n.kids.len()]
+    let close = if tag.is_empty() { "</>" } else { "</$tag>" }
+    open.push(">")
+    let flat = kids.len() == 1 && !kids[0].contains("\n") && !begins(kids[0], "<") && width(open) + width(kids[0]) < 100
+    if flat { return "$open${kids[0]}$close" }
+    let out = "$open\n"
+    for k in kids { out.push("${pad(depth + 1)}$k\n") }
+    out.push("${pad(depth)}$close")
+    out
+}
+priv fn attribute(names: Names, x: Js, depth: u64) -> str {
+    if x.op is .Text && !x.text.contains("\"") && !x.text.contains("\\") && !x.text.contains("\n") && !x.text.contains("&") { "\"${x.text}\"" } else { "{${expr(names, x, 1, depth)}}" }
+}
+priv fn child(names: Names, x: Js, depth: u64) -> str {
+    match x.op {
+        .Elem => "${mark(names.source, x.at)}${element(names, x, depth)}"
+        .Text => if plain_text(x.text) { x.text.clone() } else { "{${quoted(x.text)}}" }
+        .Bin | .Cond => {
+            // An element on a branch starts its own line.
+            let cond = expr(names, x.kids[0], if x.op is .Bin { 5 } else { 4 }, depth)
+            if x.op is .Bin && x.text == "&&" { "{$cond && ${branch(names, x.kids[1], depth)}}" }
+            else if x.op is .Cond { "{$cond ? ${branch(names, x.kids[1], depth)} : ${branch(names, x.kids[2], depth)}}" }
+            else { "{${expr(names, x, 1, depth)}}" }
+        }
+        _ => "{${expr(names, x, 1, depth)}}"
+    }
+}
+priv fn branch(names: Names, x: Js, depth: u64) -> str {
+    if !(x.op is .Elem) { return expr(names, x, 5, depth) }
+    let s = expr(names, x, 5, depth + 1)
+    if s.contains("\n") { "(\n${pad(depth + 1)}$s\n${pad(depth)})" } else { s }
+}
+/// Whether JSX keeps the text exactly when it is written bare.
+priv fn plain_text(s: str) -> bool {
+    if s.is_empty() || s.starts_with(" ") || s.ends_with(" ") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == '{' || b == '}' || b == '<' || b == '>' || b == '&' { return false }
+    }
+    true
+}
+
+// Statements.
+
+/// The innermost loop a jump would leave without a label.
+priv fn needs_label(n: Js, label: u32, inside: bool) -> bool {
+    match n.op {
+        .Break | .Continue => inside && n.id == label
+        .Loop | .For | .ForOf => { let b = n.kids.len() - 1; needs_label(n.kids[b], label, inside || n.id != label) }
+        .Arrow => false
+        _ => n.kids.any { k => needs_label(k, label, inside) }
+    }
+}
+priv fn label_name(id: u32) -> str { "at$id" }
+
+pub fn statements(names: Names, s: Vec<Js>, depth: u64) -> str {
+    let out: str = ""
+    for k in s { out.push(statement(names, k, depth)) }
+    out
+}
+priv fn block(names: Names, n: Js, depth: u64) -> str { "{\n${if n.op is .Seq { statements(names, n.kids, depth + 1) } else { statement(names, n, depth + 1) }}${pad(depth)}}" }
+
+priv fn assign_text(names: Names, n: Js, depth: u64) -> str {
+    let name = names.vars[n.id.to_u64()].clone()
+    let x = n.kids[0]
+    if x.op is .Concat && x.kids.len() > 1 && x.kids[0].op is .Var && x.kids[0].id == n.id {
+        let rest = [x.kids[i].clone() for i in 1..x.kids.len()]
+        return "$name += ${if rest.len() == 1 { expr(names, rest[0], 2, depth) } else { template(names, rest, depth) }}"
+    }
+    if !(x.op is .Elem) { return "$name = ${expr(names, x, 2, depth)}" }
+    let value = expr(names, x, 2, depth + 1)
+    if value.contains("\n") { "$name = (\n${pad(depth + 1)}$value\n${pad(depth)})" } else { "$name = $value" }
+}
+priv fn statement(names: Names, n: Js, depth: u64) -> str {
+    let text = unplaced(names, n, depth)
+    let at = if n.op is .Seq { 0 } else { n.place() }
+    if at == 0 { return text }
+    let from = std.num.min(depth * 2, text.len())
+    "${text[0..from]}${mark(names.source, at)}${text[from..text.len()]}"
+}
+priv fn unplaced(names: Names, n: Js, depth: u64) -> str {
+    let p = pad(depth)
+    match n.op {
+        .Seq => statements(names, n.kids, depth)
+        .Set => "$p${assign_text(names, n, depth)};\n"
+        .Let => if n.kids.len() == 0 { "${p}let ${names.vars[n.id.to_u64()]};\n" } else { "${p}let ${assign_text(names, n, depth)};\n" }
+        .Const => "${p}const ${assign_text(names, n, depth)};\n"
+        .Unpack => "${p}const ${expr(names, n.kids[0], 2, depth)} = ${expr(names, n.kids[1], 2, depth)};\n"
+        .Do => { let x = expr(names, n.kids[0], 2, depth); if begins(x, "{") || begins(x, "function") { "$p($x);\n" } else { "$p$x;\n" } }
+        .Assign => {
+            // A write past the end is checked where the value is made.
+            let to = if n.kids[0].op is .At { "${expr(names, n.kids[0].kids[0], 17, depth)}[${expr(names, n.kids[0].kids[1], 2, depth)}]" } else { expr(names, n.kids[0], 17, depth) }
+            "$p$to = ${expr(names, n.kids[1], 2, depth)};\n"
+        }
+        .If => {
+            let yes = n.kids[1]
+            let no = n.kids[2]
+            let others = step_count(no)
+            let head = "if (${expr(names, n.kids[0], 1, depth)}) "
+            if others == 0 && step_count(yes) == 1 && first_step(yes).op is .Return | .Break | .Continue | .Throw {
+                let s = one_line(names, first_step(yes), depth)
+                if !s.contains("\n") { return "$p$head$s\n" }
+            }
+            let out = "$p$head${block(names, yes, depth)}"
+            if others == 1 && first_step(no).op is .If { out.push(" else ${statement(names, first_step(no), depth).trim()}\n") }
+            else if others > 0 { out.push(" else ${block(names, no, depth)}\n") }
+            else { out.push("\n") }
+            out
+        }
+        .Loop | .For | .ForOf => {
+            let last = n.kids.len() - 1
+            let label = if needs_label(n.kids[last], n.id, false) { "${label_name(n.id)}: " } else { "" }
+            let head = match n.op {
+                .Loop => "while (${expr(names, n.kids[0], 1, depth)})"
+                .ForOf => "for (const ${expr(names, n.kids[0], 1, depth)} of ${expr(names, n.kids[1], 2, depth)})"
+                _ => { let i = names.vars[n.kids[0].id.to_u64()].clone(); "for (let $i = ${expr(names, n.kids[1], 2, depth)}; $i ${n.text} ${expr(names, n.kids[2], 11, depth)}; $i++)" }
+            }
+            "$p$label$head ${block(names, n.kids[last], depth)}\n"
+        }
+        .Block => "$p${label_name(n.id)}: ${block(names, n.kids[0], depth)}\n"
+        .Break | .Continue => {
+            let word = if n.op is .Break { "break" } else { "continue" }
+            if n.fixed { "$p$word;\n" } else { "$p$word ${label_name(n.id)};\n" }
+        }
+        .Return => {
+            if n.kids.len() == 0 { return "${p}return;\n" }
+            if !(n.kids[0].op is .Elem) { return "${p}return ${expr(names, n.kids[0], 1, depth)};\n" }
+            let x = expr(names, n.kids[0], 1, depth + 1)
+            if x.contains("\n") { "${p}return (\n${pad(depth + 1)}$x\n$p);\n" } else { "${p}return $x;\n" }
+        }
+        .Throw => "${p}throw ${expr(names, n.kids[0], 2, depth)};\n"
+        .Try => "${p}try ${block(names, n.kids[0], depth)} catch (${names.vars[n.kids[1].id.to_u64()]}) ${block(names, n.kids[1].kids[0], depth)}\n"
+        _ => ""
+    }
+}
+
+/// Marks each jump that leaves the innermost loop, which needs no label.
+pub fn mark_jumps(mut n: Js, inner: Option<u32>) {
+    if n.op is .Break | .Continue { n.fixed = inner is .Some(l) && l == n.id }
+    let last = if n.kids.len() > 0 { n.kids.len() - 1 } else { 0 }
+    let own = n.op is .Loop | .For | .ForOf
+    let id = n.id
+    let i: u64 = 0
+    for k in mut n.kids {
+        mark_jumps(mut k, if own && i == last { .Some(id) } else { inner })
+        i += 1
+    }
+}

@@ -93,6 +93,25 @@ fn lint_cache_argv(argv: Vec<str>) -> Vec<str> {
     out
 }
 
+/// What every answer read from an accepted checkout depends on, as key bytes: the checkout, the
+/// compiler and the mounted library.
+fn seal_inputs(seal: blood.query.QueryIndex, lib: QueryStd, identity: blood.emit.BinaryIdentity, mut raw: Vec<u8>) {
+    if seal.checkout is .Some(checkout) { bind.Pack.pack(checkout, mut raw.items) }
+    bind.Pack.pack(seal.domains, mut raw.items)
+    bind.Pack.pack(seal.coverage, mut raw.items)
+    library_inputs(lib, identity, mut raw)
+}
+/// The compiler and the mounted library, as key bytes.
+fn library_inputs(lib: QueryStd, identity: blood.emit.BinaryIdentity, mut raw: Vec<u8>) {
+    bind.Pack.pack(identity.image, mut raw.items)
+    bind.Pack.pack(lib.dir, mut raw.items)
+    bind.Pack.pack(lib.key, mut raw.items)
+    bind.Pack.pack(lib.catalog, mut raw.items)
+    bind.Pack.pack(lib.sources, mut raw.items)
+    bind.Pack.pack(lib.rows_digest, mut raw.items)
+    bind.Pack.pack(lib.pack_digest, mut raw.items)
+}
+
 /// The key of this call for one already-matched `BranchGreen` seal `seal` at `fence`, or none when
 /// nothing may answer it from the cache: a cold or verification request, a verdict-cache bypass, a
 /// fence mismatch, or a seal that does not name its checkout. `--frozen` callers may read under
@@ -101,7 +120,7 @@ fn lint_cache_key_for_seal(disk: blood.drive_core.Disk, inv: CliInvocation, root
     if inv.db == "" || !k2_cache_env_ok() { return .None }
     let .Lint { targets, fix: .None, dead, entries } = inv.cmd else { return .None }
     if seal.pin.fence != fence { return .None }
-    let checkout = seal.checkout ?? return .None
+    if seal.checkout is .None { return .None }
     let cwd = blood.drive_core.call_cwd() ?? return .None
     let root_key = checkout_dir_key(disk, root) ?? root
     let slot_bytes: Vec<u8> = []
@@ -117,16 +136,7 @@ fn lint_cache_key_for_seal(disk: blood.drive_core.Disk, inv: CliInvocation, root
     let slot = blood_core.digest("b2.drive.lint-slot.v1", slot_bytes)
     let raw: Vec<u8> = []
     bind.Pack.pack(slot, mut raw.items)
-    bind.Pack.pack(checkout, mut raw.items)
-    bind.Pack.pack(seal.domains, mut raw.items)
-    bind.Pack.pack(seal.coverage, mut raw.items)
-    bind.Pack.pack(identity.image, mut raw.items)
-    bind.Pack.pack(lib.dir, mut raw.items)
-    bind.Pack.pack(lib.key, mut raw.items)
-    bind.Pack.pack(lib.catalog, mut raw.items)
-    bind.Pack.pack(lib.sources, mut raw.items)
-    bind.Pack.pack(lib.rows_digest, mut raw.items)
-    bind.Pack.pack(lib.pack_digest, mut raw.items)
+    seal_inputs(seal, lib, identity, mut raw)
     // Key targeted nested workspace manifests into the verdict digest so source modules named
     // workspace.blood stay cacheable while deleting or toggling a nested manifest invalidates.
     let target_nested: Vec<str> = []

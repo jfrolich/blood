@@ -1,0 +1,412 @@
+/// Turns a flow graph back into nested statements. A block several others jump to becomes the
+/// code after a labeled block, and a loop's exits go after the loop, so every jump is a
+/// `break`, a `continue` or a fall through. Blood has no `goto`, so its graphs always nest.
+namespace blood.js;
+
+/// The shape of one graph, by block index. `NOWHERE` stands for no block.
+pub struct Flow {
+    /// Reverse postorder position; `NOWHERE` when unreachable.
+    order: Vec<u64>
+    idom: Vec<u64>
+    /// Blocks a backward jump returns to.
+    heads: Vec<bool>
+    /// Per head, the blocks of its loop.
+    loops: Vec<Vec<bool>>
+    /// Blocks reached by a labeled break: joins, and loop exits.
+    placed: Vec<bool>
+    /// The blocks written after block `i`, or after the loop headed by `i`, last one first.
+    after: Vec<Vec<u64>>
+    after_loop: Vec<Vec<u64>>
+}
+
+/// What a binding declares when its JavaScript can throw.
+priv const JS_ERROR: str = "js.Error"
+priv const NOWHERE: u64 = 0xffff_ffff
+
+priv fn block_no(b: blood.cfg.BlockId) -> u64 { blood.Ordinal.index(b) }
+
+/// Where a jump to `b` ends up once blocks that only pass control on are skipped.
+priv fn landing(g: blood.cfg.Cfg, b: blood.cfg.BlockId) -> u64 {
+    let at = block_no(b)
+    for _ in 0..g.blocks.rows.len() {
+        let block = g.blocks.rows[at]
+        let blood.cfg.Term.Goto { to } = block.term else { break }
+        if block.loop_head is .Some || !(for id in block.ops { if !passes_on(g, id) { break false } } else { true }) { break }
+        at = block_no(to)
+    }
+    at
+}
+/// Whether an op only moves a unit value.
+priv fn passes_on(g: blood.cfg.Cfg, id: blood.cfg.OpId) -> bool {
+    match g.ops.rows[blood.Ordinal.index(id)] {
+        .Pure { dst, scalar, .. } => scalar is .Lit && is_unit(g, g.temp_ty(dst))
+        .Fill { src, .. } => is_unit(g, g.temp_ty(src))
+        .Read { dst, site } => is_unit(g, g.temp_ty(dst))
+        .ScopeEnd | .SpliceMut | .Enter | .Leave => true
+        _ => false
+    }
+}
+priv fn is_unit(g: blood.cfg.Cfg, t: blood.TyId) -> bool {
+    g.types.nodes[blood.Ordinal.index(t)] is .Unit | .Never
+}
+
+/// The blocks control can go to from `b`. Failures the caller also declares are not edges: the
+/// exception passes through by itself.
+priv fn exits(g: blood.cfg.Cfg, b: u64) -> Vec<u64> {
+    match g.blocks.rows[b].term {
+        .Goto { to } => [landing(g, to)]
+        .Branch { yes, no, .. } => [landing(g, yes), landing(g, no)]
+        .Switch { arms, default, .. } => {
+            let out = [landing(g, a.to) for a in arms]
+            if default is .Some(d) { out.push(landing(g, d)) }
+            out
+        }
+        .Fallible { ok, failures, .. } => {
+            let out: Vec<u64> = [landing(g, ok)]
+            for f in failures { if !passes_failure(g, f) { out.push(landing(g, f.to)) } }
+            out
+        }
+        _ => []
+    }
+}
+
+/// Whether a failure edge only raises the same error again, as `?` does.
+pub fn passes_failure(g: blood.cfg.Cfg, f: blood.cfg.Catch) -> bool {
+    let temps: Vec<blood.cfg.TempId> = [f.error]
+    let locals: Vec<blood.LocalId> = []
+    let at = block_no(f.to)
+    for _ in 0..g.blocks.rows.len() {
+        for id in g.blocks.rows[at].ops {
+            match g.ops.rows[blood.Ordinal.index(id)] {
+                .Fill { dst, src } => {
+                    let place = g.places.rows[blood.Ordinal.index(dst)]
+                    if !temps.contains(src) || place.steps.len() > 0 { return false }
+                    match place.root {
+                        .Local { local } => locals.push(local)
+                        .Temp { temp } => temps.push(temp)
+                        .Arena => return false
+                    }
+                }
+                .Read { dst, site } => {
+                    let place = g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)]
+                    let same = match place.root { .Local { local } => locals.contains(local), .Temp { temp } => temps.contains(temp), .Arena => false }
+                    if !same || place.steps.len() > 0 { return false }
+                    temps.push(dst)
+                }
+                .ScopeEnd => ()
+                _ => return false
+            }
+        }
+        match g.blocks.rows[at].term {
+            .Goto { to } => at = block_no(to)
+            .Raise { value, .. } => return temps.contains(value)
+            _ => return false
+        }
+    }
+    false
+}
+
+/// The shape of what `from` leads to.
+pub fn flow_of(g: blood.cfg.Cfg, from: blood.cfg.BlockId) -> Flow {
+    let n = g.blocks.rows.len()
+    let next = [exits(g, b) for b in 0..n]
+    let entry = landing(g, from)
+    let post: Vec<u64> = []
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let stack: Vec<(u64, u64)> = [(entry, 0)]
+    seen[entry] = true
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let (b, k) = stack[top]
+        if k == next[b].len() {
+            post.push(b)
+            stack.truncate(top)
+            continue
+        }
+        // Later targets first, so the first target of a branch comes first in the final order.
+        let to = next[b][next[b].len() - 1 - k]
+        stack[top] = (b, k + 1)
+        if !seen[to] {
+            seen[to] = true
+            stack.push((to, 0))
+        }
+    }
+    let count = post.len()
+    let rpo: Vec<u64> = [post[count - 1 - i] for i in 0..count]
+    let order: Vec<u64> = Vec.filled(n, NOWHERE)
+    for i in 0..count { order[rpo[i]] = i }
+    let preds: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for b in rpo { for to in next[b] { preds[to].push(b) } }
+
+    let idom: Vec<u64> = Vec.filled(n, NOWHERE)
+    idom[entry] = entry
+    let changed = true
+    while changed {
+        changed = false
+        for b in rpo {
+            if b == entry { continue }
+            let best = NOWHERE
+            for p in preds[b] {
+                if idom[p] == NOWHERE { continue }
+                best = if best == NOWHERE { p } else { meet(idom, order, best, p) }
+            }
+            if idom[b] != best {
+                idom[b] = best
+                changed = true
+            }
+        }
+    }
+
+    let heads: Vec<bool> = Vec.filled(n, false)
+    let loops: Vec<Vec<bool>> = [[] for _ in 0..n]
+    let placed: Vec<bool> = Vec.filled(n, false)
+    for b in rpo {
+        let forward: u64 = 0
+        for p in preds[b] {
+            if order[p] < order[b] {
+                forward += 1
+                continue
+            }
+            if !heads[b] {
+                heads[b] = true
+                loops[b] = Vec.filled(n, false)
+                loops[b][b] = true
+            }
+            let work: Vec<u64> = [p]
+            while work.len() > 0 {
+                let x = work.try_pop() ?? break
+                if loops[b][x] { continue }
+                loops[b][x] = true
+                for q in preds[x] { work.push(q) }
+            }
+        }
+        if forward > 1 { placed[b] = true }
+    }
+
+    let after: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let after_loop: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for i in 0..count {
+        let b = rpo[count - 1 - i]
+        if b == entry { continue }
+        // The outermost loop the jump leaves.
+        let left = for h in rpo { if heads[h] && loops[h][idom[b]] && !loops[h][b] { break h } } else { NOWHERE }
+        let quits = g.blocks.rows[b].term is .Return | .Raise
+        if left != NOWHERE && (placed[b] || !quits) {
+            placed[b] = true
+            after_loop[left].push(b)
+        } else if placed[b] {
+            after[idom[b]].push(b)
+        }
+    }
+    Flow { order, idom, heads, loops, placed, after, after_loop }
+}
+
+/// The nearest block both `a` and `b` are reached through.
+priv fn meet(idom: Vec<u64>, order: Vec<u64>, a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while x != y {
+        while order[x] > order[y] { x = idom[x] }
+        while order[y] > order[x] { y = idom[y] }
+    }
+    x
+}
+
+/// The statements from block `b` on, up to where control leaves the region `b` dominates.
+priv fn written(mut c: Low, m: Member, g: Body, b: u64) -> Js fails { Refused } {
+    let each = each_of(mut c, m, g, b)?
+    if !g.flow.heads[b] {
+        let inner = if each is .Some(e) { let turn = turn_of(mut c, m, g, b, e)?; over_items(mut c, m, g, b, e, turn)? } else { straight(mut c, m, g, b)? }
+        return within(mut c, m, g, b, inner)?
+    }
+    let first = if each is .Some(e) { turn_of(mut c, m, g, b, e)? } else { straight(mut c, m, g, b)? }
+    let body = within(mut c, m, g, b, first)?
+    let whole = if each is .Some(e) { over_items(mut c, m, g, b, e, body)? } else { Js { op: .Loop, id: label_of(g, b), kids: [js_lit("true"), body] } }
+    let outs = g.flow.after_loop[b]
+    for i in 0..outs.len() {
+        let y = outs[outs.len() - 1 - i]
+        whole = js_node(.Seq, [Js { op: .Block, id: label_of(g, y), kids: [whole] }, written(mut c, m, g, y)?])
+    }
+    whole
+}
+/// `inner`, which is what block `b` starts, and the blocks written after it.
+priv fn within(mut c: Low, m: Member, g: Body, b: u64, move inner: Js) -> Js fails { Refused } {
+    let later = g.flow.after[b].clone()
+    for i in 0..later.len() {
+        let y = later[later.len() - 1 - i]
+        inner = js_node(.Seq, [Js { op: .Block, id: label_of(g, y), kids: [inner] }, written(mut c, m, g, y)?])
+    }
+    inner
+}
+/// A `for` over the items of a JavaScript iterable: the cursor, the variable of each turn and what it
+/// is as an `Option`, and where control goes with an item and without one.
+@derive(Copy)
+priv struct Each { at: blood.cfg.OpId, cursor: u32, given: u32, item: blood.cfg.TempId, some: blood.cfg.BlockId, none: blood.cfg.BlockId }
+/// The loop that block `b` starts, when it is one. JavaScript's own `for` tells the iterable when it
+/// ends early, which a loop that asks for each item would not.
+priv fn each_of(mut c: Low, m: Member, of: Body, b: u64) -> Option<Each> fails { Refused } {
+    let g = of.cfg
+    let block = g.blocks.rows[b]
+    if block.loop_head is .None { return .None }
+    for id in block.ops {
+        let .Call { dst, callee: .Op { slot, .. }, args, evidence, .. } = g.ops.rows[blood.Ordinal.index(id)] else { continue }
+        if (row_label(m, m.env.slot.get_cloned(slot.to_u64())) ?? "") != "std.Iter" || evidence.len() == 0 { continue }
+        let .Impl { slot: proof, .. } = g.evidence[blood.Ordinal.index(evidence[0])] else { continue }
+        if (row_label(m, blood.row_at(m.env, proof)) ?? "") != "js.Iter_for_Cursor" { continue }
+        // `while std.Iter.next(mut c) is .Some(x)` asks a variable someone named, which may go on after it.
+        let .Site { site } = args[0] else { fail lost() }
+        let cursor = (whole_local(g, g.uses.rows[blood.Ordinal.index(site)].place) ?? fail lost()).to_u32()
+        if !(c.vars[cursor.to_u64()].kind is .Hidden) { return .None }
+        let .Switch { on, arms, .. } = block.term else { fail lost() }
+        if on != dst || !(block.ops.all { x => x == id || g.ops.rows[blood.Ordinal.index(x)] is .Read | .ScopeEnd }) { fail lost() }
+        let some = for a in arms { if a.tag == 1 { break a.to } } else { fail lost() }
+        let none = for a in arms { if a.tag == 0 { break a.to } } else { fail lost() }
+        let blood.TyNode.Named { args: items, .. } = ty_node(g, g.temp_ty(dst)) else { fail lost() }
+        return .Some(Each { at: id, cursor, given: if may_be_absent(m, g, items[0]) { c.fresh("", .Hidden) } else { temp_var(of, dst) }, item: dst, some, none })
+    }
+    .None
+}
+/// What the loop does with one item.
+priv fn turn_of(mut c: Low, m: Member, g: Body, b: u64, e: Each) -> Js fails { Refused } {
+    let turn = jump(mut c, m, g, b, e.some)?
+    let item = temp_var(g, e.item)
+    if e.given == item { turn } else { js_node(.Seq, [js_set(item, js_rt("some", [js_var(e.given)])), turn]) }
+}
+/// The loop, and what follows when no item is left.
+priv fn over_items(mut c: Low, m: Member, g: Body, b: u64, e: Each, move turn: Js) -> Js fails { Refused } {
+    let whole = Js { op: .ForOf, text: ITEMS, id: label_of(g, b), kids: [js_var(e.given), js_rt("rest", [js_var(e.cursor)]), turn], at: place_at(c, m, g.cfg.op_span(e.at)) }
+    js_node(.Seq, [whole, jump(mut c, m, g, b, e.none)?])
+}
+/// Labels are unique in a definition: a nested function's blocks count from its own base.
+priv fn label_of(g: Body, b: u64) -> u32 { g.labels + b.to_u32() }
+
+priv fn jump(mut c: Low, m: Member, g: Body, from: u64, to: blood.cfg.BlockId) -> Js fails { Refused } {
+    let at = landing(g.cfg, to)
+    if g.flow.heads[at] && g.flow.order[at] <= g.flow.order[from] { return Js { op: .Continue, id: label_of(g, at) } }
+    if g.flow.placed[at] { return Js { op: .Break, id: label_of(g, at) } }
+    written(mut c, m, g, at)?
+}
+
+/// Whether `error` is the failure `name`, or what JavaScript threw when that is empty. What ends
+/// after its task was stopped is nobody's to catch.
+priv fn caught_by(signal: Option<u32>, error: u32, name: str) -> Js {
+    let args: Vec<Js> = [js_var(error)]
+    if !name.is_empty() { args.push(js_text(name)) }
+    if signal is .Some(s) { args.push(js_var(s)) }
+    js_rt(if name.is_empty() { "foreign" } else { "failed" }, args)
+}
+
+priv fn place_at(c: Low, m: Member, span: Option<u32>) -> u64 { if span is .Some(e) && c.placed && e.to_u64() < m.places.len() { m.places[e] } else { 0 } }
+
+priv fn on_stop(error: u32, move code: Js) -> Js { js_node(.If, [js_rt("leaving", [js_var(error)]), code, js_node(.Seq, [])]) }
+
+/// One block's operations and the way it ends.
+priv fn straight(mut c: Low, m: Member, g: Body, b: u64) -> Js fails { Refused } {
+    let block = g.cfg.blocks.rows[b]
+    let out: Vec<Js> = []
+    // In a cleanup, which nothing stops.
+    let masked = false
+    let (signal, stops) = (c.signal, c.stops)
+    // What a stop at the last op runs, when that op has a `catch` of its own.
+    let stopped: Option<Js> = .None
+    for k in 0..block.ops.len() {
+        let id = block.ops[k]
+        let from = out.len()
+        let ended: Option<u64> = if g.ways is .Some(w) { masked = w.masked.contains(blood.Ordinal.index(id)); w.ends.lookup(blood.Ordinal.index(id)) } else { .None }
+        c.signal = if masked { .None } else { signal }
+        c.stops = stops && !masked
+        // A cleanup that waited may have outlived the task.
+        if ended is .Some { if c.signal is .Some(s) { out.push(js_node(.Do, [js_rt("live", [js_var(s)])])) } } else { lower_op(mut c, m, g, id, mut out)? }
+        let at = place_at(c, m, g.cfg.op_span(id))
+        for i in from..out.len() { put_place(mut out[i], at) }
+        if out.len() == from { continue }
+        // A generator may be left at the `yield` of a cleanup too.
+        let yields = stops && out[out.len() - 1].yields()
+        if !(yields || c.stops && (ended is .Some || out[out.len() - 1].waits())) { continue }
+        stopped = stop_code(mut c, m, g, id, ended)?
+        if yields && stopped is .Some { c.leavable = true }
+        if k + 1 == block.ops.len() && block.term is .Fallible { break }
+        if stopped.take() is .Some(code) {
+            let error = c.fresh("error", .Hidden)
+            let call = out.try_pop() ?? js_node(.Seq, [])
+            out.push(js_node(.Try, [js_node(.Seq, [call]), Js { op: .Catch, id: error, kids: [js_node(.Seq, [on_stop(error, code), js_node(.Throw, [js_var(error)])])] }]))
+        }
+    }
+    let ends = out.len()
+    // What stops the last op, and then what follows it.
+    let own = c.signal
+    c.signal = signal
+    c.stops = stops
+    match block.term {
+        .Goto { to } => out.push(jump(mut c, m, g, b, to)?)
+        .Branch { cond, yes, no } => {
+            let a = jump(mut c, m, g, b, yes)?
+            let z = jump(mut c, m, g, b, no)?
+            out.push(js_node(.If, [temp_of(g, cond), a, z]))
+        }
+        .Switch { on, arms, default } => {
+            let ty = g.cfg.temp_ty(on)
+            let left = arms.len() + (if default is .Some { 1u64 } else { 0 })
+            let rest = match default { .Some(d) => Option.Some(jump(mut c, m, g, b, d)?), .None => Option<Js>.None }
+            // The last arm of an exhaustive match needs no test.
+            for i in 0..arms.len() {
+                let a = arms[arms.len() - 1 - i]
+                let body = jump(mut c, m, g, b, a.to)?
+                rest = .Some(match move rest {
+                    .Some(other) => js_node(.If, [tag_test(c, m, g, on, ty, a.tag)?, body, other])
+                    .None => body
+                })
+            }
+            if left > 0 && rest is .Some(r) { out.push(r) }
+        }
+        .Fallible { ok, failures, .. } => {
+            let caught: Vec<Js> = []
+            let error = c.fresh("error", .Hidden)
+            for f in failures {
+                if passes_failure(g.cfg, f) { continue }
+                if f.def.forwarded {
+                    // `fails E`: the error has no name here, so it stays the exception it is.
+                    let args: Vec<Js> = [js_var(error)]
+                    if own is .Some(s) { args.push(js_var(s)) }
+                    let keep: Vec<Js> = [js_set(temp_var(g, f.error), js_var(error))]
+                    // A `defer` that fails while another failure leaves is ignored.
+                    if g.failure is .Some(v) && !(block.ops.any { id => g.cfg.suppressed_calls.contains(id) }) { keep.push(js_set(v, js_var(error))) }
+                    keep.push(jump(mut c, m, g, b, f.to)?)
+                    caught.push(js_node(.If, [js_rt("passing", args), js_node(.Seq, keep), js_node(.Seq, [])]))
+                    continue
+                }
+                let foreign = row_name(m, f.def)? == JS_ERROR
+                let set = js_set(temp_var(g, f.error), if foreign { js_rt("caught", [js_var(error)]) } else { Js { op: .Get, text: "value", fixed: true, kids: [js_var(error)] } })
+                let body = js_node(.Seq, [set, jump(mut c, m, g, b, f.to)?])
+                caught.push(js_node(.If, [caught_by(own, error, if foreign { "" } else { row_name(m, f.def)?.to_owned() }), body, js_node(.Seq, [])]))
+            }
+            // Whatever is no failure of this call by now is a stop, or a bug, which runs nothing.
+            if stopped.take() is .Some(code) { caught.push(on_stop(error, code)) }
+            if caught.len() > 0 {
+                let call = out.try_pop() ?? js_node(.Seq, [])
+                caught.push(js_node(.Throw, [js_var(error)]))
+                out.push(js_node(.Try, [js_node(.Seq, [call]), Js { op: .Catch, id: error, kids: [js_node(.Seq, caught)] }]))
+            }
+            out.push(jump(mut c, m, g, b, ok)?)
+        }
+        .Return { value } => out.push(js_node(.Return, if is_unit(g.cfg, g.cfg.temp_ty(value)) { [] } else { [temp_of(g, value)] }))
+        .Raise { value, .. } => {
+            if g.failure is .Some(v) && is_unit(g.cfg, g.cfg.temp_ty(value)) { out.push(js_node(.Throw, [js_var(v)])); return js_node(.Seq, out) }
+            let name = type_name(m, g.cfg, g.cfg.temp_ty(value))
+            out.push(js_node(.Throw, [if name is .Some(n) { js_rt("fail", [js_text(n.to_owned()), temp_of(g, value)]) } else { temp_of(g, value) }]))
+        }
+        .Unreachable => out.push(js_node(.Throw, [js_rt("trapped", [js_text("unreachable code")])]))
+        .Trap { kind } => out.push(js_node(.Throw, [js_rt("trapped", [js_text(match kind {
+            .AssertionFailed => "assertion failed in `${m.name}`"
+            .RequiresViolation => "a `requires` of `${m.name}` was broken"
+            .EnsuresViolation => "an `ensures` of `${m.name}` was broken"
+            _ => "`${m.name}` stopped"
+        })])]))
+        .Nonlocal => fail Refused { text: "uses `return`, `break` or `continue` inside a block to leave the function around it" }
+        // The end of a cleanup, in the graph `stop_code` prints.
+        .Interrupt => ()
+        .Open => fail Refused { text: "can be interrupted, which needs tasks" }
+    }
+    if ends < out.len() && !(out[ends].op is .Seq) { out[ends].at = place_at(c, m, block.term_span) }
+    js_node(.Seq, out)
+}

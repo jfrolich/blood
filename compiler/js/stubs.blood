@@ -1,0 +1,142 @@
+/// Gives a failure that leaves an `@inline` call an edge of its own. The native compiler writes
+/// such a call out in place, with the block it takes, and joins the ends by the notes these graphs
+/// carry: where a failure of the block lands in the function that wrote it (`InlineBlockMeta`), and
+/// what the called function runs on its way out (`BlockCall`). In JavaScript both stay calls and
+/// the failure is an exception, so the notes become the catches of `Term.Fallible`.
+///
+/// A block given to a function that stays a call writes what it failed with to a variable of the
+/// caller and raises nothing but that it did. An exception carries the error itself, so those
+/// variables go.
+namespace blood.js;
+
+/// Rewrites one definition's graph and those of the functions written in it.
+pub fn land_failures(mut root: blood.cfg.Cfg) {
+    carry_errors(mut root)
+    let stubs = [if c.inline is .Some(meta) { [s.clone() for s in meta.stubs if s.kind is .Fail] } else { Vec.new<blood.cfg.NonlocalStub>() } for c in root.closures.rows]
+    land_in(mut root, stubs)
+    let all = blood.Column.take_rows(mut root.closures)
+    for c in mut all { carry_errors(mut c.body); land_in(mut c.body, stubs) }
+    root.closures = blood.Column.from_rows(move all)
+}
+priv fn land_in(mut g: blood.cfg.Cfg, stubs: Vec<Vec<blood.cfg.NonlocalStub>>) {
+    let edges = Map.new<u64, Vec<blood.cfg.Catch>>()
+    for i in 0..g.ops.rows.len() {
+        let .Closure { dst, closure, .. } = g.ops.rows[i] else { continue }
+        for s in stubs[blood.Ordinal.index(closure)] {
+            let call = call_taking(g, dst) ?? break
+            let error = s.param ?? unit_temp(mut g)
+            edges.push_entry(call, blood.cfg.Catch { row: blood.Ordinal.of(1), def: s.error.clone() ?? forwarded(), to: s.to, error })
+        }
+    }
+    // The way out of the called function ends where the failure goes on.
+    let ends: Vec<(u64, blood.cfg.TempId)> = []
+    for i in 0..g.block_calls.len() {
+        let c = g.block_calls[i]
+        let .Some(way) = (if c.fail_leave.is_some() { c.fail_leave } else { c.leave }) else { continue }
+        let last = blood.Ordinal.index(way.last)
+        let error = for e in ends { if e.0 == last { break e.1 } } else { let t = unit_temp(mut g); ends.push((last, t)); t }
+        edges.push_entry(blood.Ordinal.index(c.op), blood.cfg.Catch { row: blood.Ordinal.of(1), def: forwarded(), to: way.entry, error })
+    }
+    if edges.len() == 0 { return }
+    let spans = g.spans.rows.clone()
+    let rows = blood.Column.take_rows(mut g.blocks)
+    for (last, error) in ends { rows[last].term = .Raise { row: blood.Ordinal.of(1), value: error, trace: .PassOn } }
+    let b: u64 = 0
+    while b < rows.len() {
+        let ops = rows[b].ops.clone()
+        for k in 0..ops.len() {
+            let .Some(more) = edges.lookup(blood.Ordinal.index(ops[k])) else { continue }
+            if k + 1 == ops.len() && rows[b].term is .Fallible { ok, failures, interrupt } {
+                let all = failures.clone()
+                // What the call itself declares lands where it says.
+                for f in more { if !(all.any { x => x.def == f.def }) { all.push(f.clone()) } }
+                rows[b].term = .Fallible { ok, failures: all, interrupt }
+                break
+            }
+            let ok: blood.cfg.BlockId = blood.Ordinal.of(rows.len())
+            rows.push(blood.cfg.Block { ops: ops[k + 1..ops.len()].to_vec(), term: rows[b].term.clone(), loop_head: .None, term_span: rows[b].term_span })
+            rows[b].ops.truncate(k + 1)
+            rows[b].term = .Fallible { ok, failures: more, interrupt: .None }
+            rows[b].term_span = spans[blood.Ordinal.index(ops[k])]
+            break
+        }
+        b += 1
+    }
+    g.blocks = blood.Column.from_rows(move rows)
+}
+/// Raises the error where the block of a call would write it down, and catches it by its type where
+/// the caller would look what was written.
+priv fn carry_errors(mut g: blood.cfg.Cfg) {
+    let rows = blood.Column.take_rows(mut g.blocks)
+    if g.header.publish_local is .Some(told) {
+        // Whether the caller wants to know; an exception nobody wants is caught and ignored.
+        for b in 0..rows.len() {
+            let .Branch { cond, yes, .. } = rows[b].term else { continue }
+            if !(rows[b].ops.any { id => g.ops.rows[blood.Ordinal.index(id)] is .Read { dst, site } && dst == cond && site_local(g, site) == .Some(told.to_u64()) }) { continue }
+            let at = blood.Ordinal.index(yes)
+            let .Raise { row, trace, .. } = rows[at].term else { continue }
+            let error = for id in rows[at].ops { if g.ops.rows[blood.Ordinal.index(id)] is .Make { shape: .Enum { variant: 1 }, parts, .. } { break parts[0] } } else { continue }
+            rows[at].ops = [id for id in rows[at].ops if g.ops.rows[blood.Ordinal.index(id)] is .Read]
+            rows[at].term = .Raise { row, value: error, trace }
+            rows[b].term = .Goto { to: yes }
+        }
+    }
+    for b in 0..rows.len() {
+        let .Fallible { ok, failures, interrupt } = rows[b].term else { continue }
+        let caught: Vec<blood.cfg.Catch> = []
+        for f in failures.clone() {
+            let next = f.clone()
+            if f.def.forwarded {
+                while written_error(g, rows[blood.Ordinal.index(next.to)], rows) is .Some(w) {
+                    rows[blood.Ordinal.index(w.some)].ops = [id for id in rows[blood.Ordinal.index(w.some)].ops if !w.looks.contains(id)]
+                    caught.push(blood.cfg.Catch { row: f.row, def: w.def.clone(), to: w.some, error: w.error })
+                    next.to = w.none
+                }
+                if next.to != f.to && rows[blood.Ordinal.index(next.to)].term is .Unreachable { continue }
+            }
+            caught.push(next)
+        }
+        rows[b].term = .Fallible { ok, failures: caught, interrupt }
+    }
+    g.blocks = blood.Column.from_rows(move rows)
+}
+/// A look at one variable a block's error may be in: the error and its type, where control goes with
+/// it, what reads and empties the variable there, and where control goes without it.
+priv struct Written { error: blood.cfg.TempId, def: blood.SlotPath, some: blood.cfg.BlockId, looks: Vec<blood.cfg.OpId>, none: blood.cfg.BlockId }
+priv fn written_error(g: blood.cfg.Cfg, block: blood.cfg.Block, rows: Vec<blood.cfg.Block>) -> Option<Written> {
+    let .Switch { on, arms, .. } = block.term else { return .None }
+    if block.ops.len() != 1 || arms.len() != 2 { return .None }
+    let .Read { dst, site } = g.ops.rows[blood.Ordinal.index(block.ops[0])] else { return .None }
+    let .Some(held) = site_local(g, site) else { return .None }
+    if dst != on { return .None }
+    let full: u64 = if arms[0].tag == 1 { 0 } else { 1 }
+    let ops = rows[blood.Ordinal.index(arms[full].to)].ops
+    // The variable is read, named, and emptied for the next call.
+    if ops.len() < 4 || !(g.ops.rows[blood.Ordinal.index(ops[0])] is .Bind) { return .None }
+    let .Read { dst: error, .. } = g.ops.rows[blood.Ordinal.index(ops[1])] else { return .None }
+    let .Fill { dst: emptied, .. } = g.ops.rows[blood.Ordinal.index(ops[3])] else { return .None }
+    if whole_local(g, emptied) != .Some(held) { return .None }
+    let blood.TyNode.Named { slot, .. } = g.types.nodes[blood.Ordinal.index(g.temp_ty(error))] else { return .None }
+    .Some(Written { error, def: slot.clone(), some: arms[full].to, looks: ops[0..4].to_vec(), none: arms[1 - full].to })
+}
+/// `fails E`: whatever a function given to this one failed with.
+priv fn forwarded() -> blood.SlotPath { blood.SlotPath { slots: [], forwarded: true } }
+
+/// The call that takes the function in `t`.
+priv fn call_taking(g: blood.cfg.Cfg, t: blood.cfg.TempId) -> Option<u64> {
+    for i in 0..g.ops.rows.len() {
+        let .Call { args, .. } = g.ops.rows[i] else { continue }
+        for a in args {
+            let same = match a {
+                .Temp { temp } => temp == t
+                .Site { site } => g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].root is .Temp { temp } && temp == t
+            }
+            if same { return .Some(i) }
+        }
+    }
+    .None
+}
+priv fn unit_temp(mut g: blood.cfg.Cfg) -> blood.cfg.TempId {
+    let at = for i in 0..g.types.nodes.len() { if g.types.nodes[i] is .Unit { break i } } else { g.types.nodes.push(.Unit); g.types.nodes.len() - 1 }
+    blood.push_id(mut g.temps, blood.Ordinal.of(at))
+}

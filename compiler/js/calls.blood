@@ -1,0 +1,918 @@
+/// Calls: functions of the project, trait methods, `std` functions with a JavaScript twin, and
+/// the bindings of `pkg/js` and `pkg/react`.
+namespace blood.js;
+
+/// The builder a block of children writes to.
+priv const UI: str = "react.Ui"
+
+/// What the name of an imported module starts with when it is a Wasm module this build makes.
+pub const WASM: str = "wasm:"
+
+/// How a binding compiles. A binding is a function whose whole body is one call to a marker of
+/// `pkg/js` or `pkg/react` with literal text, so a binding needs no attribute of its own.
+@derive(Copy)
+pub enum Mark { Import, Construct, Value, Wasm, Expr, Effect, Tag, Component, Element, Child, Fragment }
+/// `pure` when the binding says it only computes; a call is taken to act otherwise.
+/// `waits` when what JavaScript gives is a promise, and the call is worth its value. `yields` when
+/// the call yields what JavaScript gives, and is worth what comes back.
+pub struct Binding { mark: Mark, texts: Vec<str>, pure: bool, waits: bool = false, yields: bool = false }
+
+pub fn binding_of(m: Member) -> Option<Binding> {
+    let .Some(g) = m.body() else { return .None }
+    if g.blocks.rows.len() != 1 { return .None }
+    let texts: Vec<str> = []
+    let found: Option<Mark> = .None
+    let flags: Vec<(blood.cfg.TempId, bool)> = []
+    let (pure, waits, yields) = (false, false, false)
+    for op in g.ops.rows {
+        match op {
+            .Pure { scalar: .Text { value }, .. } => texts.push(value.clone())
+            .Pure { dst, scalar: .Lit { bits }, .. } => if g.types.nodes[blood.Ordinal.index(g.temp_ty(dst))] is .Bool { flags.push((dst, bits == 1)) } else if !is_unit(g, g.temp_ty(dst)) { return .None }
+            .Call { callee: .Slot { slot }, .. } => {
+                let .Some(row) = m.env.slot.get_cloned(slot.to_u64()) else { return .None }
+                let .Some(name) = row_label(m, .Some(row)) else { return .None }
+                let .Some(mark) = mark_named(name) else { return .None }
+                found = .Some(mark)
+            }
+            // `js.Promises { pure, wait, yields }`.
+            .Make { parts, .. } => for i in 0..parts.len() { for (t, on) in flags { if t == parts[i] { if i == 0 { pure = on } else if i == 1 { waits = on } else { yields = on } } } }
+            .ScopeEnd | .Read => ()
+            _ => return .None
+        }
+    }
+    let .Some(mark) = found else { return .None }
+    // Handing the argument over runs nothing.
+    if mark is .Expr && texts.len() == 1 && texts[0] == "#0" && !waits && !yields { pure = true }
+    .Some(Binding { mark, texts, pure, waits, yields })
+}
+
+/// The mark a function of `pkg/js` or `pkg/react` puts on the binding that calls it.
+priv fn mark_named(name: str) -> Option<Mark> {
+    match name {
+        "js.import" => .Some(.Import)
+        "js.construct" => .Some(.Construct)
+        "js.value" => .Some(.Value)
+        "js.expr" => .Some(.Expr)
+        "js.wasm" => .Some(.Wasm)
+        "react.effect" => .Some(.Effect)
+        "react.tag" => .Some(.Tag)
+        "react.component" => .Some(.Component)
+        "react.element" => .Some(.Element)
+        "react.child" => .Some(.Child)
+        "react.fragment" => .Some(.Fragment)
+        _ => .None
+    }
+}
+
+/// `std` functions, and one of `pkg/remote`, whose JavaScript is shorter or faster than their Blood body, or whose body
+/// needs memory or SIMD. `#n` is an argument, and a leading `+` appends to the text in the first.
+priv const NATIVE: [(str, str); 277] = [
+    ("std.Vec.new", "[]"), ("std.Vec.with_capacity", "[]"), ("std.Vec.reserve", "undefined"), ("std.buf.new", "[]"),
+    ("std.Vec.any", "#0.some(#1)"), ("std.Vec.all", "#0.every(#1)"), ("std.Vec.map", "#0.map(#1)"), ("std.Vec.view_of", "#0"),
+    ("std.Vec.push", "#0.push(#1)"), ("std.Vec.truncate", "$$.truncate(#0, #1)"), ("std.Vec.contains", "$$.contains(#0, #1, #2)"), ("std.Vec.find", "$$.find(#0, #1, #2)"),
+    ("std.Vec.get_cloned", "$$.get(#0, #1, #2)"), ("std.Map.entries", "$$.entries(#0, #1, #2)"), ("std.slice.eq", "$$.eqItems(#0, #1, #2)"), ("std.slice.cmp", "$$.cmpItems(#0, #1, #2)"), ("std.text.is_empty", "(#0 === \"\")"), ("std.Vec.count", "#0.filter(#1).length"),
+    ("std.Vec.for_each", "#0.forEach(#1)"), ("std.Vec.filter", "$$.filter(#0, #1, #2)"), ("std.Vec.sort", "$$.sort(#0, #1.cmp)"), ("std.Vec.sort_by", "$$.sort(#0, #1)"),
+    ("std.Vec.sort_unstable", "$$.sort(#0, #1.cmp)"), ("std.Vec.sort_unstable_by", "$$.sort(#0, #1)"),
+    ("std.Vec.reverse", "$$.reverse(#0)"),
+    ("std.slice.sort", "$$.sort(#0, #1.cmp)"), ("std.slice.sort_by", "$$.sort(#0, #1)"),
+    ("std.slice.sort_unstable", "$$.sort(#0, #1.cmp)"), ("std.slice.sort_unstable_by", "$$.sort(#0, #1)"), ("std.slice.sort_indexed_by", "$$.sort(#0, #1)"),
+    ("std.slice.sort_by_key", "$$.sortByKey(#0, #1, #2.cmp)"), ("std.Vec.sort_u64", "$$.sort(#0, $$.ordScalar.cmp)"),
+    ("std.slice.sort_u64", "$$.sort(#0, $$.ordScalar.cmp)"), ("std.slice.sort_u64_stable", "$$.sort(#0, $$.ordScalar.cmp)"),
+    ("std.slice.sort_i64", "$$.sort(#0, $$.ordScalar.cmp)"), ("std.slice.sort_i64_stable", "$$.sort(#0, $$.ordScalar.cmp)"),
+    ("std.slice.sort_u32", "$$.sort(#0, $$.ordScalar.cmp)"), ("std.slice.sort_u32_stable", "$$.sort(#0, $$.ordScalar.cmp)"),
+    ("std.slice.sort_i32", "$$.sort(#0, $$.ordScalar.cmp)"), ("std.slice.sort_i32_stable", "$$.sort(#0, $$.ordScalar.cmp)"),
+    ("std.slice.sort_f64", "$$.sort(#0, $$.ordScalar.cmp)"), ("std.slice.sort_f64_stable", "$$.sort(#0, $$.ordScalar.cmp)"),
+    ("std.slice.sort_f32", "$$.sort(#0, $$.ordScalar.cmp)"), ("std.slice.sort_f32_stable", "$$.sort(#0, $$.ordScalar.cmp)"),
+    ("std.mem.replace", "$$.replace(#0, #1)"),
+    ("std.text.split", "$$.split(#0, #1)"), ("std.text.lines", "$$.lines(#0)"), ("std.text.join", "#0.join(#1)"),
+    ("std.text.contains", "#0.includes(#1)"), ("std.text.starts_with", "#0.startsWith(#1)"), ("std.text.ends_with", "#0.endsWith(#1)"),
+    ("std.text.trim", "$$.trim(#0)"), ("std.text.trim_view", "$$.trim(#0)"), ("std.text.trim_start", "$$.trimStart(#0)"), ("std.text.trim_end", "$$.trimEnd(#0)"),
+    ("std.text.split_whitespace", "$$.words(#0)"), ("std.text.repeat", "#0.repeat(#1)"), ("std.text.replace", "$$.replaceText(#0, #1, #2)"),
+    ("std.text.find", "$$.findText(#0, #1, 0)"), ("std.text.find_from", "$$.findText(#0, #1, #2)"),
+    ("std.text.ascii_lower_str", "$$.lower(#0)"), ("std.text.ascii_upper_str", "$$.upper(#0)"), ("std.text.cmp", "$$.compareText(#0, #1)"),
+    ("std.num.parse_u8", "$$.parseWhole(#0, $$.u8)"), ("std.num.parse_u16", "$$.parseWhole(#0, $$.u16)"), ("std.num.parse_u32", "$$.parseWhole(#0, $$.u32)"), ("std.num.parse_u64", "$$.parseWhole(#0, $$.u64)"),
+    ("std.num.parse_i32", "$$.parseWhole(#0, $$.i32)"), ("std.num.parse_i64", "$$.parseWhole(#0, $$.i64)"), ("std.num.parse_f64", "$$.parseFloating(#0)"),
+    ("std.Map.new", "new $$.BloodMap()"), ("std.Map.with_capacity", "new $$.BloodMap()"), ("std.Map.insert", "#0.set(#1, #2)"),
+    ("std.Map.len", "#0.size"), ("std.Map.is_empty", "(#0.size === 0)"), ("std.Map.contains", "#0.has(#1)"),
+    ("std.Map.lookup", "#3(#0.get(#1))"), ("std.Map.get_cloned", "#3(#0.get(#1))"), ("std.Map.get", "#3(#0.need(#1))"), ("std.Map.get_view", "#0.get(#1)"),
+    ("std.Map.remove", "#0.remove(#1)"), ("std.Map.clear", "#0.clear()"), ("std.Map.keys_view", "#0.keyList"), ("std.Map.values_view", "#0.valueList"), ("std.Map.for_each", "#0.each(#1)"),
+    ("std.Set.new", "new $$.BloodSet()"), ("std.Set.with_capacity", "new $$.BloodSet()"), ("std.Set.insert", "#0.insert(#1)"), ("std.Set.len", "#0.size"),
+    ("std.Set.is_empty", "(#0.size === 0)"), ("std.Set.contains", "#0.has(#1)"), ("std.Set.remove", "(#0.remove(#1) !== undefined)"), ("std.Set.clear", "#0.clear()"),
+    ("std.Set.items_view", "#0.keyList"), ("std.text.with_capacity", "\"\""),
+    ("std.NO_ENTRY", "$$.NO_ENTRY"), ("std.seek", "#0.seek(#1)"), ("std.Map.put", "#0.put(#1, #2)"), ("std.Map.ensure", "#0.ensure(#1, () => #2)"), ("std.Map.ensure_str", "#0.ensure(#1, () => #2)"),
+    ("std.Map.ensure_default", "#0.ensure(#1, #3.default)"), ("std.Map.insert_str_view", "#0.set(#1, #2)"), ("std.Map.shift_remove", "#0.shiftRemove(#1)"),
+    ("std.Map.get_or_insert_with", "#0.orInsert(#1, #2, #4)"), ("std.Map.update_or_insert", "#0.update(#1, #2, #3)"), ("std.Map.update_or_insert_str", "#0.update(#1, #2, #3)"),
+    ("std.Map.retain", "#0.retain(#1)"), ("std.Map.replace", "#0.replace(#1, #2)"), ("std.Map.capacity", "#0.size"), ("std.Map.reserve", "undefined"),
+    ("std.Map.lookup_str", "#2(#0.get(#1))"), ("std.Map.get_cloned_str", "#2(#0.get(#1))"), ("std.Map.get_str", "#2(#0.need(#1))"), ("std.Map.get_view_str", "#0.get(#1)"),
+    ("std.Map.contains_str", "#0.has(#1)"), ("std.Map.index_of", "#0.place(#1)"), ("std.Map.index_of_str", "#0.place(#1)"), ("std.Map.index_of_opt", "#0.find(#1)"), ("std.Map.index_of_str_opt", "#0.find(#1)"),
+    ("std.Set.contains_str", "#0.has(#1)"), ("std.Set.insert_str_view", "#0.insert(#1)"), ("std.Set.shift_remove", "(#0.shiftRemove(#1) !== undefined)"), ("std.Set.retain", "#0.retain(#1)"),
+    ("std.set_keep_membership", "$$.keepMembers(#0, #1, #2)"), ("std.Map.difference", "$$.keepMembers(#0, #1, \"Absent\")"), ("std.Map.filter", "$$.filterMap(#0, #1)"),
+    ("std.Map.map_values", "$$.mapValues(#0, #1)"), ("std.Map.union_with", "$$.unionWith(#0, #1, #2)"), ("std.Map.intersection_with", "$$.intersectionWith(#0, #1, #2)"),
+    ("std.Map.into_entries", "$$.entries(#0, $$.share, $$.share)"),
+    ("std.tasks.sleep", "$$.sleep(#signal, #0)"), ("std.tasks.Task.join", "#0.join()"), ("std.tasks.Task.join_ok", "#0.joinOk()"), ("std.tasks.Task.cancel", "#0.cancel()"),
+    ("std.tasks.CancelToken.cancel", "#0.cancel()"), ("std.tasks.CancelToken.is_cancelled", "#0.stopped"), ("std.tasks.scope_cancelled", "$$.stopped(#signal)"),
+    ("std.tasks.par_map", "#0.map(#1)"), ("std.tasks.par_for", "#0.forEach(#1)"), ("std.tasks.par_map_dynamic", "#0.map(#2)"),
+    ("std.Set.reserve", "undefined"), ("std.Set.capacity", "#0.size"),
+    ("std.f64.sin", "Math.sin(#0)"), ("std.f64.cos", "Math.cos(#0)"), ("std.f64.tan", "Math.tan(#0)"), ("std.f64.asin", "Math.asin(#0)"),
+    ("std.f64.acos", "Math.acos(#0)"), ("std.f64.atan", "Math.atan(#0)"), ("std.f64.exp", "Math.exp(#0)"), ("std.f64.expm1", "Math.expm1(#0)"),
+    ("std.f64.log1p", "Math.log1p(#0)"), ("std.f64.cbrt", "Math.cbrt(#0)"), ("std.f64.sinh", "Math.sinh(#0)"), ("std.f64.cosh", "Math.cosh(#0)"),
+    ("std.f64.tanh", "Math.tanh(#0)"), ("std.f64.log2", "Math.log2(#0)"), ("std.f64.log10", "Math.log10(#0)"), ("std.f64.sqrt", "Math.sqrt(#0)"),
+    ("std.f64.ln", "Math.log(#0)"), ("std.f64.exp2", "2 ** #0"), ("std.f64.atan2", "Math.atan2(#0, #1)"), ("std.f64.hypot", "Math.hypot(#0, #1)"),
+    ("std.f64.pow", "$$.power(#0, #1)"), ("std.f64.round", "$$.round(#0)"), ("std.f64.min", "$$.least(#0, #1)"), ("std.f64.max", "$$.greatest(#0, #1)"),
+    ("std.f64.minimum", "Math.min(#0, #1)"), ("std.f64.maximum", "Math.max(#0, #1)"), ("std.f64.INFINITY", "Infinity"), ("std.f64.NAN", "NaN"),
+    ("std.f64.NEG_INFINITY", "-Infinity"), ("std.f32.INFINITY", "Infinity"), ("std.f32.NAN", "NaN"), ("std.f32.NEG_INFINITY", "-Infinity"),
+    ("std.f64.is_nan", "Number.isNaN(#0)"), ("std.f64.is_finite", "Number.isFinite(#0)"), ("std.text.char_count", "$$.charCount(#0)"),
+    ("std.text.count", "$$.countText(#0, #1)"), ("std.text.rfind", "$$.findLastText(#0, #1)"), ("std.text.matches_at", "$$.matchesAt(#0, #1, #2)"),
+    ("std.text.eq_ignore_ascii_case", "($$.lower(#0) === $$.lower(#1))"), ("std.text.from_utf8", "$$.fromUtf8(#0)"), ("std.text.from_utf8_slice", "$$.fromUtf8(#0)"),
+    ("std.bytes.to_str", "$$.fromUtf8(#0)"), ("std.text.from_scalar", "String.fromCodePoint(#0)"), ("std.bytes.of_str", "Array.from($$.encoded(#0))"),
+    ("std.text.fmt_f64_fixed", "$$.fixed(#0, #1)"), ("std.text.fmt_f32_fixed", "$$.fixed(#0, #1)"), ("std.text.push_f64", "+$$.fixed(#1, #2)"),
+    ("std.text.push_f32", "+$$.fixed(#1, #2)"), ("std.text.push_u64", "+String(#1)"), ("std.text.push_i64", "+String(#1)"),
+    ("std.text.push_f64_shortest", "+$$.floatText(#1)"), ("std.bytes.count_byte", "$$.countByte(#0, #1)"), ("std.bytes.find", "$$.findBytes(#0, #1, #2, #3)"),
+    ("std.bytes.find_byte", "$$.findByte(#0, #1, #2, #3)"), ("std.bytes.find_byte2", "$$.findByte(#0, #1, #2, #3, #4)"),
+    ("std.bytes.find_byte3", "$$.findByte(#0, #1, #2, #3, #4, #5)"), ("std.bytes.rfind_byte", "$$.findOption(#0.lastIndexOf(#1))"),
+    ("std.bytes.validate_utf8", "$$.checkUtf8(#0)"), ("std.bytes.is_valid_utf8", "($$.badUtf8(#0) < 0)"), ("std.json_is_valid_utf8", "($$.badUtf8(#0) < 0)"),
+    ("std.bytes.is_ascii", "#0.every((x) => x < 128)"), ("std.copy_bytes_upto", "$$.copyBytes(#0, #1, #2)"), ("std.json.skip_ws", "$$.skipSpace(#0, #1)"),
+    ("std.json.find_escape", "$$.jsonStop(#0, #1, 256)"), ("std.json.stop_at", "$$.jsonStop(#0, #1, 128)"), ("std.sort.sort_by_key", "$$.sortByKey(#0, #1, #2.cmp)"),
+    ("std.Vec.sort_by_key", "$$.sortByKey(#0, #1, #2.cmp)"), ("std.Vec.retain", "$$.retain(#0, #1)"), ("std.OrderedMap.new", "new $$.BloodMap()"),
+    ("std.OrderedMap.with_capacity", "new $$.BloodMap()"), ("std.OrderedMap.capacity", "#0.size"), ("std.OrderedMap.len", "#0.size"),
+    ("std.OrderedMap.is_empty", "(#0.size === 0)"), ("std.OrderedMap.clear", "#0.clear()"), ("std.OrderedMap.contains", "#0.has(#1)"),
+    ("std.OrderedMap.get", "#3(#0.need(#1))"), ("std.OrderedMap.get_cloned", "#3(#0.get(#1))"), ("std.OrderedMap.get_view", "#0.get(#1)"),
+    ("std.OrderedMap.insert", "#0.set(#1, #2)"), ("std.OrderedMap.replace", "#0.replace(#1, #2)"), ("std.OrderedMap.remove", "#0.shiftRemove(#1)"),
+    ("std.OrderedMap.keys", "#0.keyList.map((x) => #1(x))"), ("std.OrderedMap.values", "#0.valueList.map((x) => #1(x))"), ("std.OrderedMap.entries", "$$.entries(#0, #1, #2)"),
+    ("std.OrderedMap.into_entries", "$$.entries(#0, $$.same, $$.same)"), ("std.OrderedMap.for_each", "#0.each(#1)"), ("std.OrderedMap.key_view_at", "#0.keyList[#1]"),
+    ("std.OrderedMap.value_view_at", "#0.valueList[#1]"), ("std.om_live_at", "(#1 < #0.size ? #1 : 18446744073709551615n)"),
+    ("std.seek_bytes", "$$.seekBytes(#0, #1)"), ("std.Map.index_of_slice", "#0.place(#1)"), ("std.Map.index_of_slice_opt", "#0.find(#1)"),
+    ("remote.internal.stop", "$$.stop(#0)"),
+    ("std.json_trusted_utf8", "false"), ("std.copy_bytes_range", "$$.copyItems(#0, #1, #2, #3, #4)"),
+    ("std.json.put", "$$.putNext(#0, #1, #2)"), ("std.json.put_str", "$$.putNext(#0, #1, JSON.stringify(#2))"),
+    ("std.json.put_f64", "$$.putNext(#0, #1, $$.jsonNumber(#2))"), ("std.put_u64", "$$.putNext(#0, #1, String(#2))"), ("std.put_i64", "$$.putNext(#0, #1, String(#2))"),
+    ("std.put_null_at", "$$.putText(#0, #1, \"null\")"), ("std.put_bool_at", "$$.putText(#1, #2, String(#0))"),
+    ("std.put_str_bytes_at", "$$.putText(#0, #1, JSON.stringify($$.decoded(#2)))"),
+    ("std.os_errno", "$$.errnoAt(#0)"), ("std.errno_text", "$$.errnoText(#0)"),
+    ("std.rt.monotonic_ns", "$$.clock.now()"), ("std.rt.wall_ns", "$$.clock.wall().ns"),
+    ("std.cell.Cell.new", "new $$.Cell(#0)"), ("std.cell.Cell.get", "#0.v"), ("std.cell.Cell.set", "(#0.v = #1)"), ("std.cell.Cell.replace", "$$.replace(#0, #1)"),
+    ("std.sync.Atomic.new", "new $$.Cell(#0)"),
+
+    ("std.sync.Mutex.new", "new $$.Mutex(#0)"), ("std.sync.Mutex.into_inner", "#0.take()"), ("std.sync.Mutex.is_locked", "#0.held"), ("std.sync.Mutex.is_held_by_current_task", "#0.held"),
+    ("std.sync.Mutex.is_poisoned", "#0.poisoned"), ("std.sync.Mutex.with", "#0.with(#1)"), ("std.sync.Mutex.try_with", "#0.tryWith(#1)"),
+    ("std.sync.Shared.new", "new $$.Shared(#0)"), ("std.sync.Shared.share", "#0.share()"), ("std.sync.Shared.strong_count", "#0.count"), ("std.sync.Shared.with", "#1(#0.v)"),
+    ("std.sync.Shared.try_unwrap", "#0.unwrap()"), ("std.sync.Shared.release", "#0.release()"), ("std.sync.Shared.release_with", "#0.release(#1)"),
+    ("std.sync.Shared.new_mutex", "new $$.Shared(new $$.Mutex(#0))"), ("std.sync.Shared.with_mutex", "#0.v.with(#1)"), ("std.sync.Shared.try_with_mutex", "#0.v.tryWith(#1)"),
+    ("std.sync.Shared.try_unwrap_mutex", "#0.unwrap($$.takeMutex)"), ("std.sync.Shared.release_mutex", "#0.release(undefined, $$.takeMutex)"), ("std.sync.Shared.release_mutex_with", "#0.release(#1, $$.takeMutex)"),
+    ("std.sync.Shared.new_atomic", "new $$.Shared(new $$.Cell(#0))"), ("std.sync.Shared.try_unwrap_atomic", "#0.unwrap($$.takeCell)"), ("std.sync.Shared.release_atomic", "#0.release()"),
+]
+/// The functions of `NATIVE` whose Blood body needs memory, when a function they are given waits or
+/// yields. `#call` runs that function.
+priv const PAUSING: [(str, str); 11] = [
+    ("std.Vec.sort_by_key", "$$.sortByKeyWith(#call, #0, #1, #2.cmp)"), ("std.slice.sort_by_key", "$$.sortByKeyWith(#call, #0, #1, #2.cmp)"),
+    ("std.sort.sort_by_key", "$$.sortByKeyWith(#call, #0, #1, #2.cmp)"), ("std.Map.get_or_insert_with", "$$.orInsertWith(#call, #0, #1, #2, #4)"),
+    ("std.Map.update_or_insert", "$$.updateWith(#call, #0, #1, #2, #3)"), ("std.Map.update_or_insert_str", "$$.updateWith(#call, #0, #1, #2, #3)"),
+    ("std.Map.filter", "$$.filterMapWith(#call, #0, #1)"), ("std.Map.map_values", "$$.mapValuesWith(#call, #0, #1)"),
+    ("std.Map.union_with", "$$.unionWithBy(#call, #0, #1, #2)"), ("std.Map.retain", "$$.retainWith(#call, #0, #1)"), ("std.Set.retain", "$$.retainWith(#call, #0, #1)"),
+]
+priv fn pausing(name: str, given: Pause) -> Option<str> {
+    for (of, code) in PAUSING {
+        if of != name { continue }
+        return .Some(if given is .Waits { "$$.waited(${std.text.replace(code, "#call", "$$.ask")})" } else { std.text.replace(code, "#call", "$$.run") })
+    }
+    .None
+}
+/// `NATIVE` by name. The `f32` functions are the `f64` ones, rounded.
+priv fn natives() -> Map<str, str> {
+    let out = Map.with_capacity<str, str>(NATIVE.len() * 2)
+    for (name, code) in NATIVE { out.insert(name.clone(), code.clone()) }
+    for (name, code) in NATIVE {
+        if !name.starts_with("std.f64.") { continue }
+        let own = "std.f32.${name[8..name.len()]}"
+        if !out.contains(own) { out.insert(own, if code.contains("Math.") || code.starts_with("2 **") || code.contains("power") { "$$.fround($code)" } else { code.clone() }) }
+    }
+    out
+}
+priv fn native(w: Whole, name: str) -> Option<view str> from { w } { w.natives.get_view_str(name) }
+
+/// What a trait implementation is for a scalar: `std.Eq_for_u32`.
+@derive(Copy)
+priv enum Scalar { Number, Float, Float32, Truth, Text }
+priv fn scalar_impl(name: str, prefix: str) -> Option<Scalar> {
+    if !name.starts_with(prefix) { return .None }
+    match name[prefix.len()..name.len()] {
+        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => .Some(.Number)
+        "f64" => .Some(.Float)
+        "f32" => .Some(.Float32)
+        "bool" => .Some(.Truth)
+        "str" => .Some(.Text)
+        _ => .None
+    }
+}
+
+priv fn evidence_name(m: Member, g: Body, id: blood.EvidenceId) -> view str from { m } {
+    if g.cfg.evidence[blood.Ordinal.index(id)] is .Impl { slot, .. } { row_label(m, blood.row_at(m.env, slot)) ?? "" } else { "" }
+}
+/// The dictionary that proves a bound, or `None` for a trait without methods.
+priv fn dictionary(c: Low, m: Member, g: Body, id: blood.EvidenceId) -> Option<Js> fails { Refused } {
+    match g.cfg.evidence[blood.Ordinal.index(id)] {
+        // A service a method needs is no dictionary.
+        .Impl { slot, .. } if blood.row_at(m.env, slot) is .Some(row) && m.env.sig_view(row.to_u64()).node is .Layer => .None
+        .Bound { param, bound } => for b in c.bounds { if b.param == param && b.bound == bound { break .Some(js_var(b.id)) } } else { .None }
+        .Impl { slot, inner, .. } => {
+            let row = blood.row_at(m.env, slot) ?? fail Refused { text: "uses a trait this build did not load" }
+            let name = row_label(m, .Some(row)) ?? ""
+            if m.env.sig_view(row.to_u64()).node is .Trait { return .None }
+            if scalar_impl(name, "std.Eq_for_") is .Some { return .Some(js_named(.Rt, "eqScalar", [])) }
+            if scalar_impl(name, "std.Ord_for_") is .Some(s) { return .Some(js_named(.Rt, if s is .Text { "ordText" } else { "ordScalar" }, [])) }
+            if scalar_impl(name, "std.Show_for_") is .Some(s) { return .Some(js_named(.Rt, match s { .Float => "showFloat", .Float32 => "showFloat32", _ => "showScalar" }, [])) }
+            let places: Vec<str> = []
+            let made = m.env.sig_view(row.to_u64())
+            for p in 0..made.generics.len() { for b in made.generics[p].bounds { places.push(bound_place(p, row_label(m, blood.sig_walk(m.env, row, b.target, 0)) ?? "")) } }
+            let found: Vec<(str, Js)> = []
+            for k in 0..inner.len() {
+                let at = places.get_cloned(k) ?? ""
+                // `takes_dictionary` leaves this one out.
+                if !c.w.hashes && at.ends_with(" std.Hash") { continue }
+                if dictionary(c, m, g, inner[k])? is .Some(d) { found.push((at, d)) }
+            }
+            found.sort_by { a, b => a.0.cmp(b.0) }
+            let args = [d.1.clone() for d in found]
+            let def = js_named(.Def, name.to_owned(), [])
+            .Some(if args.len() == 0 { def } else { js_call(def, args) })
+        }
+    }
+}
+
+/// The `Eq` and `Hash` by which a map tells its keys apart, unless comparing all their parts does.
+priv fn key_rule(c: Low, m: Member, g: Body, name: str, sig: blood.Sig, evidence: Vec<blood.EvidenceId>) -> Option<(Js, Js)> fails { Refused } {
+    // A slice looks up a `Vec`, by the rule the map has.
+    if !c.w.hashes || name.starts_with("std.Map.index_of_slice") { return .None }
+    let e: u64 = 0
+    for p in sig.generics {
+        let same: Option<Js> = .None
+        for b in p.bounds {
+            if e >= evidence.len() { return .None }
+            let of = row_label(m, bound_row(m, name, b.target)) ?? ""
+            if of == "std.Eq" { same = dictionary(c, m, g, evidence[e])? }
+            if of == "std.Hash" && same is .Some(eq) && !is_plain_key(c.w, m, g.cfg, evidence[e]) && dictionary(c, m, g, evidence[e])? is .Some(hash) { return .Some((eq.clone(), hash)) }
+            e += 1
+        }
+    }
+    .None
+}
+/// Whether a hash is known to cover every part of its value.
+priv fn is_plain_key(w: Whole, m: Member, g: blood.cfg.Cfg, id: blood.EvidenceId) -> bool {
+    let .Impl { slot, inner, .. } = g.evidence[blood.Ordinal.index(id)] else { return false }
+    let name = row_label(m, blood.row_at(m.env, slot)) ?? return false
+    if !(if is_std(name) { is_plain_std(name) } else { w.members.get_view_str(name) is .Some && !w.by_hand.contains(name) }) { return false }
+    for i in inner { if !is_plain_key(w, m, g, i) { break false } } else { true }
+}
+priv fn is_plain_std(name: str) -> bool {
+    scalar_impl(name, "std.Hash_for_") is .Some || name == "std.Hash_for_Vec" || name == "std.Hash_for_Box" || name == "std.Hash_for_Ordering"
+}
+/// Whether this is a hash of `std` over less than all parts, such as that of a `BitSet`.
+priv fn is_partial_std(name: str) -> bool { is_std(name) && name[last_dot(name)..name.len()].starts_with("Hash_for_") && !is_plain_std(name) }
+/// The impls of `std.Hash` in the project that don't cover every part: the ones someone wrote, and
+/// the derived ones that use one.
+pub fn find_by_hand(members: Map<str, Member>) -> Set<str> {
+    let out = Set.new<str>()
+    let derived: Vec<str> = []
+    for m in members.values_view() {
+        if !(m.sig.node is .Impl { target, .. } && (row_label(m, m.row(target)) ?? "") == "std.Hash") { continue }
+        if m.derived { derived.push(m.name.clone()) } else { let _ = out.insert(m.name.clone()) }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for name in derived {
+            if out.contains(name) { continue }
+            let .Some(m) = members.get_view_str(name) else { continue }
+            if (m.env.names.any { n => out.contains(n) || is_partial_std(n) }) { let _ = out.insert(name.clone()); changed = true }
+        }
+    }
+    out
+}
+
+/// The row a bound of the function `name` names; a function's own bounds start from itself.
+priv fn bound_row(m: Member, name: str, path: blood.SlotPath) -> Option<u32> {
+    if name == m.name { return m.row(path) }
+    for r in m.env.slot { if (row_label(m, .Some(r)) ?? "") == name { return blood.sig_walk(m.env, r, path, 0) } }
+    .None
+}
+/// The function that copies a value of the type: a value that can be shared stays itself.
+priv fn copier(c: Low, m: Member, g: blood.cfg.Cfg, t: blood.TyId) -> Js {
+    if is_value(m, g, t) { return js_named(.Rt, "same", []) }
+    if ty_node(g, t) is .Param { index } {
+        if c.copies.contains(index) { return js_named(.Rt, "same", []) }
+        for b in c.bounds { if b.param == index && b.clone { return js_var(b.id) } }
+    }
+    js_named(.Rt, "clone", [])
+}
+
+/// Appends `more` to the text in a place.
+priv fn append_text(mut c: Low, m: Member, g: Body, to: blood.cfg.Arg, move more: Js, mut out: Vec<Js>) fails { Refused } {
+    match to {
+        .Site { site } => {
+            let place = g.cfg.uses.rows[blood.Ordinal.index(site)].place
+            let old = read_place(c, m, g, place)?
+            out.push(write_place(c, m, g, place, js_node(.Concat, [old, more]))?)
+        }
+        .Temp { temp: t } => out.push(js_set(temp_var(g, t), js_node(.Concat, [temp_of(g, t), more])))
+    }
+}
+
+/// The builder variable an argument lends, when it is one.
+priv fn builder_of(m: Member, g: Body, a: blood.cfg.Arg) -> Option<u32> {
+    if !is_named(m, g.cfg, arg_ty(g, a), UI) { return .None }
+    let blood.cfg.Arg.Site { site } = a else { return .None }
+    let blood.cfg.Root.Local { local } = g.cfg.places.rows[blood.Ordinal.index(g.cfg.uses.rows[blood.Ordinal.index(site)].place)].root else { return .None }
+    .Some(blood.Ordinal.index(local).to_u32())
+}
+
+/// The closure literal an argument is, when it is one.
+priv fn closure_of(g: Body, a: blood.cfg.Arg) -> Option<blood.ClosureId> {
+    let blood.cfg.Arg.Temp { temp } = a else { return .None }
+    let .Some(op) = g.makers[blood.Ordinal.index(temp)] else { return .None }
+    if g.cfg.ops.rows[blood.Ordinal.index(op)] is .Closure { closure, .. } { .Some(closure) } else { .None }
+}
+
+/// One argument as its parameter takes it.
+priv fn pass(mut c: Low, m: Member, g: Body, a: blood.cfg.Arg, generic: bool) -> Js fails { Refused } {
+    match a {
+        .Site { site } => {
+            let u = g.cfg.uses.rows[blood.Ordinal.index(site)]
+            if u.how is .Mut { return lend(mut c, m, g, u.place, generic)? }
+            let x = reach_place(c, m, g, u.place, reach_of(u.how))?
+            if u.how is .Copy { clone_of(c, m, g, u.place, x) } else { x }
+        }
+        .Temp { temp: t } => {
+            if c.blocks.get_cloned(temp_var(g, t)) is .Some(kids) { js_node(.Arrow, [js_node(.Params, []), js_node(.Seq, [js_node(.Return, [fragment(kids)])])]) } else { temp_of(g, t) }
+        }
+    }
+}
+priv fn arg_binder(g: Body, a: blood.cfg.Arg) -> bool {
+    a is .Site { site } && g.cfg.uses.rows[blood.Ordinal.index(site)].how is .Mut
+}
+
+/// A callback JavaScript keeps outlives this call, so it can only hold what stays the same.
+priv fn check_kept(c: Low, m: Member, g: Body, a: blood.cfg.Arg) fails { Refused } {
+    // A block of children runs at once.
+    if a is .Temp { temp } && c.blocks.contains(temp_var(g, temp)) { return }
+    for id in given_closures(g.cfg, m.held[c.at], a) { check_captures(c, m, g, written_in(c, m)[id])? }
+}
+priv fn check_captures(c: Low, m: Member, g: Body, cl: blood.cfg.CfgClosure) fails { Refused } {
+    for i in 0..cl.captures.len() {
+        let l = blood.Ordinal.index(cl.captures[i])
+        let row = g.cfg.locals.rows[l]
+        if row.binder is .Mut && is_named(m, g.cfg, row.ty, UI) { continue }
+        // A function this one was given: its caller is held to the same rules.
+        if ty_node(g.cfg, row.ty) is .Closure { continue }
+        let name = c.vars[l].name.clone()
+        if c.vars[l].kind is .Param && !c.component && !is_value(m, g.cfg, row.ty) && !(row.binder is .Move) { fail Refused { text: "passes JavaScript a callback that reads `$name`, which was only lent to this function; `.clone()` it first" } }
+        if i < cl.capture_modes.len() && cl.capture_modes[i] is .Mut { fail Refused { text: "passes JavaScript a callback that changes `$name`, a variable that is gone when the callback runs" } }
+        if !c.frozen[l] { fail Refused { text: "passes JavaScript a callback that reads `$name`, which changes; copy it to a new `let` first" } }
+    }
+}
+
+/// Whether a struct is a set of props: a project's own struct with a field anyone can set.
+priv fn is_props(m: Member, row: Option<u32>) -> bool {
+    let .Some(r) = row else { return false }
+    if (row_label(m, row) ?? "std.").starts_with("std.") { return false }
+    let env = m.env
+    if env.sig_view(r.to_u64()).node is .Struct { fields, .. } { fields.any { f => !f.private } } else { false }
+}
+
+priv fn lower_call(mut c: Low, m: Member, g: Body, dst: blood.cfg.TempId, callee: blood.Callee, args: Vec<blood.cfg.Arg>, evidence: Vec<blood.EvidenceId>, type_args: Vec<blood.TyId>, mut out: Vec<Js>) fails { Refused } {
+    let builder: Option<u32> = .None
+    for a in args { if builder_of(m, g, a) is .Some(ui) { builder = .Some(ui) } }
+    match callee {
+        .Local { local } => {
+            let values = [pass(mut c, m, g, a, false)? for a in args if builder_of(m, g, a) is .None]
+            let given = local < m.graphs[c.at].header.param_count
+            let does = [closure_fact(c, m, id).pause() for id in m.held[c.at].lookup(local) ?? []]
+            let pause = if given { c.through } else { for p in does { if !(p is .Never) { break p } } else { .Never } }
+            // Only the runtime can tell whether it is one of the functions that yield.
+            let sure = if given { m.sig.node is .Fn { params, .. } && params.count { p => m.sig.types.nodes[blood.Ordinal.index(p.ty)] is .Closure } == 1 } else { does.all { p => p is .Yields } }
+            let call = js_call(js_var(local), values)
+            if pause is .Yields && !sure { call.kids.insert(0, js_named(.Rt, "run", [])) ?? () }
+            finish(g, dst, builder, paused(c, pause, call), mut out)
+        }
+        .Op { slot, op } => {
+            let row = m.env.slot[slot.to_u64()]
+            let name = row_label(m, .Some(row)) ?? ""
+            let (ops, service) = match m.env.sig_view(row.to_u64()).node {
+                .Trait { ops, .. } => (ops.clone(), false)
+                .Service { ops, .. } => (ops.clone(), true)
+                _ => fail Refused { text: "calls `$name` in a way JavaScript output does not know" }
+            }
+            let method = ops[op.to_u64()].clone()
+            if name == TASKS { lower_tasks(mut c, m, g, method.name, dst, args, mut out)?; return }
+            if evidence.len() == 0 { fail Refused { text: "calls `$name.${method.name}`, which is C code" } }
+            let proof = evidence_name(m, g, evidence[0])
+            if name == "std.Show" {
+                let x = arg_value(c, m, g, args[0])?
+                let text = match scalar_impl(proof, "std.Show_for_") {
+                    .Some(.Text) => x
+                    .Some(.Number) => js_node(.ToStr, [x])
+                    // React shows nothing for a bare `true`.
+                    .Some(.Truth) => js_named(.ToStr, "bool", [x])
+                    .Some(.Float) => js_rt("floatText", [x])
+                    .Some(.Float32) => js_rt("float32Text", [x])
+                    .None => js_named(.Method, "show", [dictionary(c, m, g, evidence[0])? ?? fail Refused { text: "shows a value without a `Show`" }, x])
+                }
+                append_text(mut c, m, g, args[1], text, mut out)?
+                return
+            }
+            // Only a float has a value without an order.
+            if name == "std.Ord" && method.name == "unordered" && scalar_impl(proof, "std.Ord_for_") is .Some(s) && !(s is .Float | .Float32) { out.push(give(g, dst, js_lit("false"))); return }
+            let values: Vec<Js> = []
+            let fact = fact_of(c.w.facts, op_key(name, op)).to_owned()
+            for i in 0..args.len() {
+                if keeps(fact, i) { check_kept(c, m, g, args[i])? }
+                let given = given_pause(c, m, g, args[i])
+                if given is .Yields { fail Refused { text: "gives `$name.${method.name}` a function that yields, and only a function can take one, not a method of a trait or a service" } }
+                if fact.waits is .None && given is .Waits { fail Refused { text: "gives `$name.${method.name}` a function that waits, and nothing that implements it waits" } }
+                let generic = !service && lends_cell(m.env.sig_view(row.to_u64()), method, i)
+                values.push(pass(mut c, m, g, args[i], generic)?)
+            }
+            if name == "std.Eq" && scalar_impl(proof, "std.Eq_for_") is .Some { out.push(give(g, dst, js_named(.Bin, "===", values))); return }
+            let next = method.params.len()
+            let from = (if service { provider(c, m, g, evidence[0], values, mut next)? } else { dictionary(c, m, g, evidence[0])? }) ?? fail Refused { text: "calls `$name` without an implementation" }
+            let kids: Vec<Js> = [from]
+            for i in 0..method.params.len() { kids.push(values[i].clone()) }
+            if fact.waits is .Some && fact.stops && c.signal is .Some(s) { kids.push(js_var(s)) }
+            let call = js_named(.Method, js_field(method.name), kids)
+            out.push(give(g, dst, paused(c, fact.pause(), call)))
+        }
+        .SelfRef => call_named(mut c, m, g, dst, m.name, m.sig, args, evidence, type_args, builder, mut out)?
+        .Slot { slot } => {
+            let row = m.env.slot[slot.to_u64()]
+            let name = row_label(m, .Some(row)) ?? fail Refused { text: "calls a function this build did not load" }
+            call_named(mut c, m, g, dst, name.to_owned(), m.env.sig_view(row.to_u64()), args, evidence, type_args, builder, mut out)?
+        }
+        .Member => fail Refused { text: "is in a recursive group JavaScript output does not support" }
+    }
+}
+/// Whether a trait method takes this argument through a `ref` cell: a `mut` of a type only the
+/// implementation knows. `Self` is the trait's own name, a path without steps.
+priv fn lends_cell(sig: blood.Sig, method: blood.SigOp, i: u64) -> bool {
+    if !(method.params[i].binder is .Mut) { return false }
+    match sig.types.nodes[blood.Ordinal.index(method.params[i].ty)] {
+        .Param => true
+        .Named { slot, .. } => slot.slots.len() == 0
+        _ => false
+    }
+}
+priv fn finish(g: Body, dst: blood.cfg.TempId, builder: Option<u32>, move value: Js, mut out: Vec<Js>) {
+    match builder {
+        .Some(id) => out.push(Js { op: .Put, id, kids: [value] })
+        .None => out.push(give(g, dst, value))
+    }
+}
+
+/// What running the function `id`, written in the body being lowered, does.
+priv fn closure_fact(c: Low, m: Member, id: u64) -> Fact { closure_does(m, m.graphs[c.at], m.held[c.at], c.w.facts, id, c.through) }
+/// How any of these pause.
+priv fn pause_of(facts: Vec<Fact>) -> Pause { for f in facts { if !(f.pause() is .Never) { break f.pause() } } else { .Never } }
+/// How an argument that is a function pauses: one written here, or one of this body's own.
+priv fn given_pause(c: Low, m: Member, g: Body, a: blood.cfg.Arg) -> Pause {
+    let written = pause_of([closure_fact(c, m, id) for id in given_closures(g.cfg, m.held[c.at], a)])
+    if !(written is .Never) { return written }
+    if ty_node(g.cfg, arg_ty(g, a)) is .Closure && arg_local(g.cfg, a, 0) is .Some(l) && l < m.graphs[c.at].header.param_count { c.through } else { .Never }
+}
+
+priv fn call_named(mut c: Low, m: Member, g: Body, dst: blood.cfg.TempId, name: str, sig: blood.Sig, args: Vec<blood.cfg.Arg>, evidence: Vec<blood.EvidenceId>, type_args: Vec<blood.TyId>, builder: Option<u32>, mut out: Vec<Js>) fails { Refused } {
+    // `Percent(x)` asks the rule of the type, and the graph traps when it answers no.
+    if sig.node is .Refined {
+        out.push(give(g, dst, js_call(js_named(.Def, name, []), [pass(mut c, m, g, args[0], false)?])))
+        return
+    }
+    let blood.SigNode.Fn { params, .. } = sig.node else { fail Refused { text: "calls `$name`, which is not a function" } }
+    if mark_named(name) is .Some { fail Refused { text: "calls `$name` as a part of other code; give it a function of its own, with literal text" } }
+    let fact = fact_of(c.w.facts, name).to_owned()
+    for i in 0..args.len() {
+        if keeps(fact, i) { check_kept(c, m, g, args[i])? }
+    }
+    if fact.kind is .Once { out.push(give(g, dst, js_named(.Def, name, []))); return }
+    if fact.binding is .Some(b) {
+        let value = bound_call(mut c, m, g, name, b, sig, args, mut out)?
+        if b.waits && b.yields { fail Refused { text: "calls `$name`, a binding that says both `wait` and `yields`; whoever runs the generator waits for what it yields" } }
+        if b.waits {
+            if !needed(m, name, sig).contains(TASKS) { fail Refused { text: "calls `$name`, a binding that waits, which has to say so: `needs { $TASKS }`" } }
+            value = awaited_js(c, value)
+        }
+        if b.yields { value = js_node(.Yield, [value]) }
+        finish(g, dst, builder, value, mut out)
+        return
+    }
+    let values: Vec<Js> = []
+    let states: Vec<Js> = []
+    // A function given one that waits or yields is compiled another time, to do so too.
+    let given: Pause = for a in args { let p = given_pause(c, m, g, a); if !(p is .Never) { break p } } else { .Never }
+    let twin = given is .Yields || given is .Waits && fact.pause() is .Never && !std_waits(name)
+    if twin && name.starts_with("std.sync.") { fail Refused { text: "${if given is .Waits { "waits" } else { "yields" }} inside `$name`, while it holds a lock, and nothing else could take it meanwhile; ${if given is .Waits { "wait" } else { "yield" }} first, then lock" } }
+    if given is .Yields { for i in 0..args.len() { if keeps(fact, i) && given_pause(c, m, g, args[i]) is .Yields { fail Refused { text: "gives `$name` a function that yields, and it passes that on to JavaScript, which takes it for an ordinary one" } } } }
+    for i in 0..args.len() {
+        // What a layer holds follows the arguments.
+        if i >= params.len() { states.push(pass(mut c, m, g, args[i], false)?); continue }
+        if builder_of(m, g, args[i]) is .Some { continue }
+        let want = sig.types.nodes[blood.Ordinal.index(params[i].ty)].clone()
+        let x = pass(mut c, m, g, args[i], params[i].binder is .Mut && want is .Param)?
+        // A generic callback lends its `mut T` through a cell; this literal takes the object.
+        if want is .Closure { params: asked, .. } && ty_node(g.cfg, arg_ty(g, args[i])) is .Closure { params: got, .. } {
+            let lent = [asked[k].binder is .Mut && sig.types.nodes[blood.Ordinal.index(asked[k].ty)] is .Param && in_place(m, g.cfg, got[k].ty) for k in 0..asked.len()]
+            if lent.contains(true) {
+                let vars = [c.fresh("cell", .Hidden) for _ in asked]
+                let inner = [if lent[k] { js_named(.Get, "v", [js_var(vars[k])]) } else { js_var(vars[k]) } for k in 0..vars.len()]
+                let call = js_call(x, inner)
+                let yields = given_pause(c, m, g, args[i]) is .Yields
+                x = js_node(.Arrow, [js_node(.Params, [js_var(v) for v in vars]), js_node(.Seq, [js_node(.Return, [if yields { js_named(.Yield, "*", [call]) } else { call }])])])
+                if yields { x.text = GENERATOR }
+            }
+        }
+        values.push(x)
+    }
+    let e: u64 = 0
+    for (_, d) in dictionaries(c, m, g, name, sig, evidence, type_args, mut e)? { values.push(d.clone()) }
+    if twin && name.starts_with("std.tasks.par_") {
+        if given is .Yields { fail in_a_task() }
+        let all = js_named(.Method, "map", [values[0].clone(), values[values.len() - 1].clone()])
+        // One that is stopped waits for the others to clean up.
+        out.push(give(g, dst, awaited(c, if c.stops { js_rt("every", [all]) } else { js_named(.Raw, "Promise.all(#0)", [all]) })))
+        return
+    }
+    let pause: Pause = if twin { given } else if std_waits(name) { .Waits } else { fact.pause() }
+    for (_, x) in providers(c, m, g, name, sig, evidence, e, states)? { values.push(x.clone()) }
+    if fact.waits is .Some && fact.stops && c.signal is .Some(s) { values.push(js_var(s)) }
+    let quiet = pause is .Never && !(for i in 0..params.len() { if builder_of(m, g, args[i]) is .None && params[i].binder is .Mut { break true } } else { false })
+    let code: Option<str> = if twin { pausing(name, given) } else { match native(c.w, name) { .Some(x) => .Some(x.to_owned()), .None => .None } }
+    if code is .Some(code) {
+        if code.starts_with("+") {
+            append_text(mut c, m, g, args[0], Js { op: .Raw, text: code[1..code.len()].clone(), fixed: true, kids: values }, mut out)?
+            return
+        }
+        if values.len() > 0 && key_rule(c, m, g, name, sig, evidence)? is .Some(rule) { values[0] = js_rt("by", [values[0].clone(), rule.0.clone(), rule.1.clone()]) }
+        let text = with_signal(c.signal, code, mut values)
+        let raw = Js { op: .Raw, text, fixed: quiet, kids: values }
+        out.push(give(g, dst, paused(c, pause, raw)))
+        return
+    }
+    let call = js_call(js_named(.Def, if twin { "$name${twin_mark(given)}" } else { name.clone() }, []), values)
+    call.fixed = quiet
+    if fact.kind is .Hook { call.text = HOOK }
+    finish(g, dst, builder, paused(c, pause, call), mut out)
+}
+
+/// The JavaScript a binding stands for.
+priv fn bound_call(mut c: Low, m: Member, g: Body, name: str, b: Binding, sig: blood.Sig, args: Vec<blood.cfg.Arg>, mut out: Vec<Js>) -> Js fails { Refused } {
+    let blood.SigNode.Fn { params, .. } = sig.node else { fail Refused { text: "calls `$name`, which is not a function" } }
+    let rest = [i for i in 0..params.len() if builder_of(m, g, args[i]) is .None]
+    let text = b.texts.get_cloned(0) ?? ""
+    let from = js_named(.Import, "$text\n${b.texts.get_cloned(1) ?? ""}", [])
+    match b.mark {
+        .Wasm => js_named(.Import, "$WASM$text\ndefault", [])
+        .Import | .Construct | .Value | .Expr | .Effect => {
+            let values = [pass(mut c, m, g, args[i], false)? for i in rest]
+            match b.mark {
+                .Value => from
+                .Construct => { let call = js_call(from, values); call.text = "new"; call.fixed = true; call }
+                .Import => { let call = js_call(from, values); call.fixed = true; if fact_of(c.w.facts, name).kind is .Hook { call.text = HOOK }; call }
+                .Expr => {
+                    // Each `#n` gets an operand of its own, so one named twice runs once.
+                    let code: str = ""
+                    let own: Vec<Js> = []
+                    let text = with_signal(c.signal, text, mut values)
+                    let i: u64 = 0
+                    while i < text.len() {
+                        let digit = text.byte(i) == '#' && i + 1 < text.len() && text.byte(i + 1) >= '0' && text.byte(i + 1) <= '9'
+                        if digit && own.len() < 10 {
+                            let at = (text.byte(i + 1) - '0').to_u64()
+                            if at >= values.len() { fail Refused { text: "calls `$name`, whose JavaScript names `#$at`, an argument it does not have" } }
+                            code.push("#${own.len()}")
+                            own.push(values[at].clone())
+                            i += 2
+                            continue
+                        }
+                        let end = i + 1
+                        while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+                        code.push(text[i..end])
+                        i = end
+                    }
+                    Js { op: .Raw, text: code, id: if fact_of(c.w.facts, name).kind is .Hook { 1 } else { 0 }, fixed: true, kids: own }
+                }
+                _ => {
+                    // `write_deps` fills in what the callback reads, so nobody writes the list.
+                    values.push(js_named(.Arr, READS, []))
+                    let call = js_call(js_named(.Import, "react\n$text", []), values)
+                    call.text = HOOK
+                    call
+                }
+            }
+        }
+        .Tag | .Component | .Fragment | .Element | .Child => {
+            let kind = match b.mark { .Tag => js_text(text), .Component => from, _ => js_node(.Nothing, []) }
+            let props = js_node(.Nothing, [])
+            let key = js_node(.Nothing, [])
+            let kids: Vec<Js> = []
+            let services: Vec<Js> = []
+            // A tag by name and a context provider take attributes and children like any tag.
+            let like_tag = b.mark is .Tag | .Component || rest.len() > 0 && (sig.types.nodes[blood.Ordinal.index(params[rest[0]].ty)] is .Str || is_named(m, g.cfg, arg_ty(g, args[rest[0]]), "react.Context"))
+            for n in 0..rest.len() {
+                let i = rest[n]
+                let a = args[i]
+                if b.mark is .Element && (n == 0 || !like_tag) {
+                    if n == 0 { kind = if like_tag { pass(mut c, m, g, a, false)? } else if type_name(m, g.cfg, arg_ty(g, a)) is .Some(t) && t == "react.Component" { pass(mut c, m, g, a, false)? } else { let (def, given) = component_of(mut c, g, m, a, mut out)?; services = given; def } }
+                    else if sig.types.nodes[blood.Ordinal.index(params[i].ty)] is .Str {
+                        key = pass(mut c, m, g, a, false)?
+                        // The default says there is none.
+                        if a is .Temp { temp } && is_empty_text(g, temp) { key = js_node(.Nothing, []) }
+                    }
+                    else { props = pass(mut c, m, g, a, false)? }
+                    continue
+                }
+                if a is .Temp { temp: t } && c.blocks.get_cloned(temp_var(g, t)) is .Some(block) { kids.push(block); continue }
+                let value = pass(mut c, m, g, a, false)?
+                let ty = arg_ty(g, a)
+                if ty_node(g.cfg, ty) is .Closure { params: given, .. } && given.len() == 1 && is_named(m, g.cfg, given[0].ty, UI) { kids.push(js_call(value, [])); continue }
+                if like_tag && ty_node(g.cfg, ty) is .Named { slot, .. } && is_props(m, blood.row_at(m.env, slot)) {
+                    // Props written in place leave out their defaults when printed; `key_props`
+                    // sees to the others.
+                    let written = a is .Temp { temp } && g.makers[blood.Ordinal.index(temp)] is .Some(op) && g.cfg.ops.rows[blood.Ordinal.index(op)] is .Make
+                    let these = if written { value } else { js_rt("props", [value, unset_props(c, m, g, ty)?]) }
+                    // A component can take props of its own and the attributes of its element.
+                    props = if props.op is .Nothing { these } else { js_node(.Obj, [js_node(.Spread, [props]), js_node(.Spread, [these])]) }
+                    continue
+                }
+                kids.push(value)
+            }
+            if b.mark is .Child { return kids.try_pop() ?? js_node(.Nothing, []) }
+            if services.len() > 0 {
+                let whole: Vec<Js> = if props.op is .Nothing { [] } else { [js_node(.Spread, [props])] }
+                whole.append_move(services)
+                props = js_node(.Obj, whole)
+            }
+            let all: Vec<Js> = [kind, props, key]
+            all.append_move(kids)
+            Js { op: .Elem, fixed: like_tag, kids: all }
+        }
+    }
+}
+
+/// The plain defaults a props struct declares, by property.
+priv fn unset_props(c: Low, m: Member, g: Body, t: blood.TyId) -> Js fails { Refused } {
+    let blood.TyNode.Named { slot, .. } = ty_node(g.cfg, t) else { return js_node(.Obj, []) }
+    let row = blood.row_at(m.env, slot) ?? fail Refused { text: "names a type this build did not load" }
+    let sig = m.env.sig_view(row.to_u64())
+    let blood.SigNode.Struct { fields, .. } = sig.node else { return js_node(.Obj, []) }
+    let kids: Vec<Js> = []
+    for f in fields {
+        let .Some(at) = f.default else { continue }
+        let value = match sig.values[at.to_u64()] {
+            // `js.unset()`: only the key matters, which React takes apart from the props.
+            _ if f.name == "key" && !(sig.values[at.to_u64()] is .Text) => js_lit("undefined")
+            .Bool { value } => js_lit("$value")
+            .Text { value } => js_text(value.clone())
+            .Lit { lit: .Int { low, .. } } => js_lit("$low")
+            _ => continue
+        }
+        kids.push(js_named(.Field, struct_field(c.w, row_label(m, .Some(row)) ?? "", f.name), [value]))
+    }
+    js_node(.Obj, kids)
+}
+priv fn is_empty_text(g: Body, t: blood.cfg.TempId) -> bool {
+    let .Some(op) = g.makers[blood.Ordinal.index(t)] else { return false }
+    g.cfg.ops.rows[blood.Ordinal.index(op)] is .Pure { scalar: .Text { value }, .. } && value.is_empty()
+}
+
+/// What a call passes for the bounds of its callee, each with the prop a component takes it as. `e`
+/// passes the evidence for them, which runs parameter by parameter, bound by bound.
+priv fn dictionaries(c: Low, m: Member, g: Body, name: str, sig: blood.Sig, evidence: Vec<blood.EvidenceId>, type_args: Vec<blood.TyId>, mut e: u64) -> Vec<(str, Js)> fails { Refused } {
+    let out: Vec<(str, str, Js)> = []
+    for p in 0..sig.generics.len() {
+        for b in sig.generics[p].bounds {
+            if e >= evidence.len() { break }
+            let of = row_label(m, bound_row(m, name, b.target)) ?? ""
+            // `key_rule` sees to it.
+            if of == "std.Hash" && (!c.w.hashes || native(c.w, name) is .Some) { e += 1; continue }
+            if of == "std.Clone" {
+                let copy = copier(c, m, g.cfg, type_args[p])
+                // The runtime only copies the items of a list or a map.
+                if copy.op is .Rt && copy.text == "clone" && native(c.w, name) is .Some { copy.text = "share" }
+                out.push((bound_place(p, of), bound_prop(of, p), copy))
+            }
+            else if dictionary(c, m, g, evidence[e])? is .Some(d) { out.push((bound_place(p, of), bound_prop(of, p), d)) }
+            e += 1
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    [(d.1.clone(), d.2.clone()) for d in out]
+}
+/// `$show`, and `$show1` for the second type parameter.
+priv fn bound_prop(of: str, param: u64) -> str { "$$${of[last_dot(of)..of.len()].clone().ascii_lower_str()}${if param > 0 { "$param" } else { "" }}" }
+
+/// The component `{ p => card(p) }` only forwards to, which is how a function passed by name
+/// arrives here, and a prop for each service it needs.
+priv fn component_of(mut c: Low, g: Body, m: Member, a: blood.cfg.Arg, mut out: Vec<Js>) -> (Js, Vec<Js>) fails { Refused } {
+    let id = closure_of(g, a) ?? fail unnamed()
+    let cl = written_in(c, m)[blood.Ordinal.index(id)]
+    let def = forwards_to(m, cl) ?? fail unnamed()
+    let frame = frame_of(mut c, m, cl.body, cl.body, cl.body.entry)
+    let inner = body_of(cl.body, Map.new(), frame)
+    let given: Vec<Js> = []
+    for op in inner.cfg.blocks.rows[blood.Ordinal.index(inner.cfg.entry)].ops {
+        let .Call { callee, args, evidence, type_args, .. } = inner.cfg.ops.rows[blood.Ordinal.index(op)].clone() else { lower_op(mut c, m, inner, op, mut out)?; continue }
+        let name = callee_name(m, callee)
+        let sig = sig_named(m, name)
+        let e: u64 = 0
+        for (prop, d) in dictionaries(c, m, inner, name, sig, evidence, type_args, mut e)? { given.push(js_named(.Field, prop, [d.clone()])) }
+        let states = [pass(mut c, m, inner, args[i], false)? for i in cl.params.len()..args.len()]
+        for (service, x) in providers(c, m, inner, name, sig, evidence, e, states)? { given.push(js_named(.Field, service_prop(service), [x.clone()])) }
+    }
+    (def, given)
+}
+priv fn unnamed() -> Refused { Refused { text: "shows a component that is not a named function, so React would start it over on every render" } }
+pub fn forwards_to(m: Member, cl: blood.cfg.CfgClosure) -> Option<Js> {
+    if cl.body.blocks.rows.len() != 1 { return .None }
+    let found: Option<Js> = .None
+    for op in cl.body.ops.rows {
+        match op {
+            .Call { callee, args, .. } => {
+                if !(callee is .Slot | .SelfRef) { return .None }
+                let name = callee_name(m, callee)
+                let sig = sig_named(m, name)
+                let blood.SigNode.Fn { params, .. } = sig.node else { return .None }
+                // Everything after the arguments is what a layer holds.
+                if found.is_some() || params.len() != cl.params.len() { return .None }
+                for i in 0..params.len() { if !(arg_local(cl.body, args[i], 0) is .Some(l)) || l.to_u64() != blood.Ordinal.index(cl.params[i]) { return .None } }
+                found = .Some(js_named(.Def, name.to_owned(), []))
+            }
+            .Read | .ScopeEnd => ()
+            _ => return .None
+        }
+    }
+    found
+}
+
+priv fn lower_intrinsic(mut c: Low, m: Member, g: Body, dst: blood.cfg.TempId, name: str, args: Vec<blood.cfg.Arg>, mut out: Vec<Js>) fails { Refused } {
+    if name == "str_push" {
+        let more = arg_value(c, m, g, args[1])?
+        append_text(mut c, m, g, args[0], more, mut out)?
+        return
+    }
+    if name == "buf_push" {
+        out.push(give(g, dst, js_named(.Method, "push", [arg_value(c, m, g, args[0])?, arg_value(c, m, g, args[1])?])))
+        return
+    }
+    for a in args { if a is .Site { site } { own_array(c, m, g, g.cfg.uses.rows[blood.Ordinal.index(site)], mut out)? } }
+    let v = [arg_value(c, m, g, a)? for a in args]
+    let ty = g.cfg.temp_ty(dst)
+    let value = match name {
+        "buf_len" | "slice_len" => Js { op: .Get, text: "length", fixed: arg_frozen(c, m, g, args[0]), kids: v }
+        "str_len" => js_rt("byteLength", v)
+        "str_byte" => js_rt("byteAt", v)
+        "str_concat" => js_node(.Concat, v)
+        "str_slice" | "str_slice_copy" => js_rt("sliceText", v)
+        "str_from_char" => js_named(.Raw, "String.fromCodePoint(#0)", v)
+        "buf_new" => js_node(.Arr, [])
+        "buf_filled" => js_rt("filled", [v[1].clone(), v[0].clone()])
+        // An item that moves out of a list both copies hold stays marked.
+        "buf_get" | "buf_take" if g.taken[blood.Ordinal.index(dst)] && can_share(c, m, g.cfg, arg_ty(g, args[0])) => js_rt("out", v)
+        "buf_get" => Js { op: .At, text: "checked", fixed: arg_frozen(c, m, g, args[0]), kids: v }
+        "buf_take" => js_rt("take", v)
+        "buf_drop_from" => js_lit("undefined")
+        "buf_set" => js_rt("setAt", v)
+        "buf_pop" => js_rt("pop", v)
+        "buf_swap" | "slice_swap" => js_rt("swap", v)
+        "buf_truncate" => js_rt("truncate", v)
+        "buf_slice" | "slice_sub" | "buf_slice_mut" => {
+            // A slice of everything, as every `for` takes, is the array itself.
+            if known(g, args[1]) is .Some(0) && is_length_of(g, args[2], args[0]) { v[0].clone() }
+            else { js_rt(if name == "buf_slice_mut" || lent_mut(g, args[0]) { "window" } else { "part" }, v) }
+        }
+        "cast" => {
+            let from = arg_ty(g, args[0])
+            if int_of(g.cfg, from) is .Some((_, 64)) && !is_small(g, args[0]) && ty_node(g.cfg, ty) is .Float { bits } { return out.push(give(g, dst, js_named(.Raw, if bits == 32 { "$$.fround(Number(#0))" } else { "Number(#0)" }, v))) }
+            match (int_of(g.cfg, from), int_of(g.cfg, ty)) {
+                (.Some((fs, fb)), .Some((ts, tb))) => {
+                    let widens = tb >= fb && (fs == ts || !fs && tb > fb)
+                    if widens { v[0].clone() } else { js_rt("cast", [v[0].clone(), js_named(.Rt, int_name(ts, tb), [])]) }
+                }
+                (.None, .Some((ts, tb))) => js_rt("saturate", [v[0].clone(), js_named(.Rt, int_name(ts, tb), [])])
+                _ => if ty_node(g.cfg, ty) is .Float { bits: 32 } { js_rt("fround", v) } else { v[0].clone() }
+            }
+        }
+        "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
+            let (signed, bits) = int_of(g.cfg, ty) ?? (false, 64u8)
+            if bits == 64 { js_rt("wrapping", [js_text(if name == "wrapping_add" { "+" } else if name == "wrapping_sub" { "-" } else { "*" }), v[0].clone(), v[1].clone(), js_named(.Rt, int_name(signed, bits), [])]) }
+            else { wrapped(signed, bits, if name == "wrapping_mul" { js_rt("imul", v) } else { js_named(.Bin, if name == "wrapping_add" { "+" } else { "-" }, v) }) }
+        }
+        "lend" => if ty_node(g.cfg, ty) is .Slice && ty_node(g.cfg, arg_ty(g, args[0])) is .Str { js_rt("encoded", v) } else { v[0].clone() }
+        // `.to_owned()` on a `str`, which JavaScript never changes in place.
+        "str_from_utf8_unchecked" => if ty_node(g.cfg, arg_ty(g, args[0])) is .Str { v[0].clone() } else { js_rt("decoded", v) }
+        "buf_into_str_unchecked" => js_rt("decoded", if v.len() == 2 { [js_rt("part", [v[0].clone(), js_lit("0"), v[1].clone()])] } else { v })
+        // Tasks take turns here, so an atomic is a field. The order an operation asks for comes last.
+        "atomic_load" | "atomic_into_inner" => js_named(.Raw, "#0.v", v)
+        "atomic_store" => js_named(.Raw, "(#0.v = #1)", v)
+        "atomic_swap" => js_rt("replace", [v[0].clone(), v[1].clone()])
+        "atomic_compare_exchange" => js_rt("exchange", [v[0].clone(), v[1].clone(), v[2].clone()])
+        "atomic_fetch_add" | "atomic_fetch_sub" | "atomic_fetch_and" | "atomic_fetch_or" => js_rt("fetchAnd", [v[0].clone(), js_text(match name { "atomic_fetch_add" => "+", "atomic_fetch_sub" => "-", "atomic_fetch_and" => "&", _ => "|" }), v[1].clone(), number_name(g.cfg, ty)?])
+        "atomic_fence" => js_lit("undefined")
+        "f64_sqrt" => js_named(.Raw, "Math.sqrt(#0)", v)
+        "f64_abs" | "f32_abs" => js_named(.Raw, "Math.abs(#0)", v)
+        "f64_floor" | "f32_floor" => js_named(.Raw, "Math.floor(#0)", v)
+        "f64_ceil" | "f32_ceil" => js_named(.Raw, "Math.ceil(#0)", v)
+        "f64_trunc" | "f32_trunc" => js_named(.Raw, "Math.trunc(#0)", v)
+        "f32_sqrt" => js_rt("fround", [js_named(.Raw, "Math.sqrt(#0)", v)])
+        // Nothing in JavaScript has a size; `std` only asks to choose an algorithm.
+        "size_of" if !m.ns.starts_with("std") => fail Refused { text: "asks for the size of a type, which JavaScript does not have" }
+        _ => machine_value(g, dst, name, args, v)?
+    }
+    out.push(give(g, dst, value))
+}
+/// An array is a value here, which others may hold too, so a slice that changes one gets a copy
+/// that only this place has.
+priv fn own_array(c: Low, m: Member, g: Body, u: blood.cfg.UseSite, mut out: Vec<Js>) fails { Refused } {
+    if !(u.how is .Mut) || !(ty_node(g.cfg, g.cfg.places.rows[blood.Ordinal.index(u.place)].ty) is .Array) { return }
+    out.push(write_place(c, m, g, u.place, js_named(.Method, "slice", [read_place(c, m, g, u.place)?]))?)
+}
+/// Operations on bits, bytes in memory and SIMD vectors.
+priv fn machine_value(g: Body, dst: blood.cfg.TempId, name: str, args: Vec<blood.cfg.Arg>, move v: Vec<Js>) -> Js fails { Refused } {
+    let ty = g.cfg.temp_ty(dst)
+    let u32_ = js_named(.Rt, "u32", [])
+    if name.starts_with("load_") || name.starts_with("store_") {
+        v.push(js_named(.Rt, if name.ends_with("u16_le") { "u16" } else if name.ends_with("u32_le") { "u32" } else { "u64" }, []))
+        return js_rt(if name.starts_with("load_") { "load" } else { "store" }, v)
+    }
+    if name.starts_with("simd_") {
+        let vector = if lane_of(g.cfg, ty) is .Some { ty } else { arg_ty(g, args[0]) }
+        let count = if ty_node(g.cfg, vector) is .Simd { width, .. } { js_lit("$width") } else { js_lit("0") }
+        let lane = if lane_of(g.cfg, vector) is .Some(l) { number_name(g.cfg, l)? } else { u32_ }
+        return match name {
+            "simd_splat" => js_rt("splat", [v[0].clone(), count])
+            "simd_from_array" | "simd_to_array" => v[0].clone()
+            "simd_lane" => js_rt("at", v)
+            "simd_load" => js_rt("loadLanes", [v[0].clone(), v[1].clone(), count, lane])
+            "simd_load_slice" => js_rt("loadSlice", [v[0].clone(), v[1].clone(), count])
+            "simd_store" => js_rt("storeLanes", [v[0].clone(), v[1].clone(), v[2].clone(), lane])
+            "simd_store_slice" => js_rt("storeSlice", v)
+            "simd_movemask" => js_rt("movemask", v)
+            "simd_select" => js_rt("select", v)
+            "simd_swizzle" => js_rt("swizzle", v)
+            "simd_alignr" => js_rt("align", v)
+            "simd_popcount" => js_named(.Raw, "#0.map((x) => $$.popcount(x, #1))", [v[0].clone(), lane])
+            "simd_reduce_add" => js_rt("sumLanes", [v[0].clone(), lane])
+            "simd_sat_add" | "simd_sat_sub" => js_rt("clampSum", [v[0].clone(), v[1].clone(), js_lit(if name == "simd_sat_add" { "1" } else { "-1" }), lane])
+            "simd_widen_u8" | "simd_widen_i8" => v[0].clone()
+            "simd_udot" | "simd_sdot" | "simd_usdot" => js_rt("dot", [v[0].clone(), v[1].clone(), v[2].clone(), lane])
+            "simd_madd" => js_rt("dot", [js_rt("splat", [js_lit("0"), count]), v[0].clone(), v[1].clone(), lane])
+            "simd_compress" => js_rt("compress", v)
+            _ => fail no_twin(name)
+        }
+    }
+    match name {
+        "leading_zeros" | "trailing_zeros" | "popcount" | "swap_bytes" | "mul_hi" => {
+            v.push(number_name(g.cfg, ty)?)
+            js_rt(match name { "leading_zeros" => "leadingZeros", "trailing_zeros" => "trailingZeros", "swap_bytes" => "swapBytes", "mul_hi" => "multiplyHigh", _ => "popcount" }, v)
+        }
+        "rotate_left" | "rotate_right" => js_rt("rotate", [v[0].clone(), v[1].clone(), number_name(g.cfg, ty)?, js_lit(if name == "rotate_left" { "true" } else { "false" })])
+        "carrying_add" | "borrowing_sub" => js_rt("carry", [v[0].clone(), v[1].clone(), v[2].clone(), number_name(g.cfg, arg_ty(g, args[0]))?, js_lit(if name == "borrowing_sub" { "true" } else { "false" })])
+        "clmul_u64" => js_rt("carryless", v)
+        "bitcast" => js_rt("bitcast", [v[0].clone(), number_name(g.cfg, arg_ty(g, args[0]))?, number_name(g.cfg, ty)?])
+        "buf_grow_u8" => if ty_node(g.cfg, arg_ty(g, args[0])) is .Buf { elem } && int_of(g.cfg, elem) is .Some((false, 8)) { js_rt("grow", v) } else { js_lit("undefined") }
+        "buf_copy_bytes" => if v.len() == 4 { js_rt("copyItems", [v[0].clone(), v[1].clone(), v[0].clone(), v[2].clone(), v[3].clone()]) } else if ty_node(g.cfg, arg_ty(g, args[2])) is .Str { js_rt("copyItems", [v[0].clone(), v[1].clone(), js_rt("encoded", [v[2].clone()]), v[3].clone(), v[4].clone()]) } else { js_rt("copyItems", v) }
+        "buf_push_within_cap" => js_rt("tryPush", v)
+        "volatile_zero_bytes" | "volatile_zero_slice" => js_rt("zero", v)
+        "crypto_sha256_blocks" => js_rt("sha256Blocks", v)
+        "crc32_ieee_update" => js_rt("crc32", v)
+        "black_box" => v[0].clone()
+        // Nothing here has a size, and `std` takes its general path for what is large.
+        "size_of" => js_lit("64")
+        // `std` counts steps where it has no raw memory, as it has none here.
+        "steps" => js_lit("1")
+        "cpu_has" | "target_linux" | "try_crypto_sha1_blocks" | "try_crypto_sha512_blocks" => js_lit("false")
+        "target_os" => js_lit("3")
+        "target_os_enum" => js_text("Wasm")
+        _ => fail no_twin(name)
+    }
+}
+priv fn no_twin(name: str) -> Refused { Refused { text: "uses `$name`, a machine operation with no JavaScript twin" } }
+priv fn arg_frozen(c: Low, m: Member, g: Body, a: blood.cfg.Arg) -> bool {
+    match a {
+        .Site { site } => root_frozen(c, m, g, g.cfg.places.rows[blood.Ordinal.index(g.cfg.uses.rows[blood.Ordinal.index(site)].place)].root)
+        .Temp { temp } => root_frozen(c, m, g, blood.cfg.Root.Temp { temp })
+    }
+}
+/// Whether what is written to the argument has to reach where it came from.
+priv fn lent_mut(g: Body, a: blood.cfg.Arg) -> bool {
+    let site = match a {
+        .Site { site } => site
+        .Temp { temp } => if g.makers[blood.Ordinal.index(temp)] is .Some(op) && g.cfg.ops.rows[blood.Ordinal.index(op)] is .Read { site, .. } { site } else { return false }
+    }
+    g.cfg.uses.rows[blood.Ordinal.index(site)].how is .Mut
+}
+priv fn is_length_of(g: Body, a: blood.cfg.Arg, of: blood.cfg.Arg) -> bool {
+    let blood.cfg.Arg.Temp { temp } = a else { return false }
+    let .Some(op) = g.makers[blood.Ordinal.index(temp)] else { return false }
+    let blood.cfg.Op.Intrinsic { args, .. } = g.cfg.ops.rows[blood.Ordinal.index(op)] else { return false }
+    match (args[0], of) {
+        (.Site { site: x }, .Site { site: y }) => g.cfg.uses.rows[blood.Ordinal.index(x)].place == g.cfg.uses.rows[blood.Ordinal.index(y)].place
+        (.Temp { temp: x }, .Temp { temp: y }) => x == y
+        _ => false
+    }
+}

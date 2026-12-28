@@ -1,0 +1,1396 @@
+/// The runtime module every build writes beside its output.
+namespace blood.js;
+
+pub const RUNTIME: str = """
+// The part of Blood that JavaScript has no operator for. Written by `blood build --emit js`.
+
+/** A failure (`fails { E }`): `type` is the declared name of E and `value` is the E. */
+export class BloodError extends Error {
+  constructor(type, value) {
+    super(type);
+    this.name = "BloodError";
+    this.type = type;
+    this.value = value;
+  }
+}
+/** A bug Blood stops on: an index past the end, an overflow. No `catch` in Blood takes it. */
+export class BloodTrap extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "BloodTrap";
+  }
+}
+/** Ends a task that was stopped at the wait it is in. Nothing catches it but what started the task. */
+export class BloodStop extends Error {
+  constructor() {
+    super("stopped");
+    this.name = "BloodStop";
+  }
+}
+/** What a `fail` throws. A `js.Error` is an ordinary one, so that JavaScript can read it. */
+export const fail = (type, value) => (type === "js.Error" ? Object.assign(new Error(value.message), { name: value.name }) : new BloodError(type, value));
+export const failed = (error, type, signal) => !signal?.aborted && error instanceof BloodError && error.type === type;
+/** Whether JavaScript threw it, which Blood knows as a `js.Error`. */
+export const foreign = (error, signal) => !signal?.aborted && !(error instanceof BloodError || error instanceof BloodTrap || error instanceof BloodStop);
+/** Whether it is a failure at all, for a function that passes on what its callback fails with. */
+export const passing = (error, signal) => !signal?.aborted && !(error instanceof BloodTrap || error instanceof BloodStop);
+export const caught = (error) => ({ name: String(error?.name ?? "Error"), message: String(error?.message ?? error) });
+export const trapped = (message) => new BloodTrap(message);
+export const stop = (why) => { throw trapped(why); };
+export const check = (ok) => { if (!ok) throw trapped("assertion failed"); };
+
+// Integers are numbers. A 64-bit one past what a number holds exactly is a BigInt, and never one
+// that would fit a number, so `===`, `<` and text need no care. The helpers below take both.
+const EXACT = Number.MAX_SAFE_INTEGER;
+const fit = (x) => (x >= -EXACT && x <= EXACT ? Number(x) : x);
+const whole = (name, low, high, bits) => {
+  const type = (x) => {
+    if (x >= low && x <= high) return x + 0;
+    throw trapped(`$${name} overflow: $${x}`);
+  };
+  return Object.assign(type, { low, high, bits, kind: (low < 0 ? "Int" : "Uint") + bits });
+};
+const wide = (name, low, high) => {
+  const type = (x) => {
+    if (typeof x === "bigint" ? x >= low && x <= high : x <= EXACT && x >= type.least) return typeof x === "bigint" ? fit(x) : x + 0;
+    throw trapped(`$${name} overflow: $${x}`);
+  };
+  return Object.assign(type, { low, high, bits: 64, least: low < 0 ? -EXACT : 0, kind: (low < 0 ? "BigInt" : "BigUint") + 64 });
+};
+export const u8 = whole("u8", 0, 255, 8);
+export const u16 = whole("u16", 0, 65535, 16);
+export const u32 = whole("u32", 0, 4294967295, 32);
+export const u64 = wide("u64", 0n, 2n ** 64n - 1n);
+export const i8 = whole("i8", -128, 127, 8);
+export const i16 = whole("i16", -32768, 32767, 16);
+export const i32 = whole("i32", -2147483648, 2147483647, 32);
+export const i64 = wide("i64", -(2n ** 63n), 2n ** 63n - 1n);
+/** A 64-bit integer as Blood keeps one, from a number or a BigInt JavaScript has. */
+export const long = (x) => {
+  if (typeof x === "bigint" ? x < i64.low || x > u64.high : !Number.isSafeInteger(x)) throw trapped(`$${x} is not a 64-bit integer`);
+  return typeof x === "bigint" ? fit(x) : x + 0;
+};
+export const f32 = { bits: 32, kind: "Float32" };
+export const f64 = { bits: 64, kind: "Float64" };
+export const imul = Math.imul;
+export const floor = Math.floor;
+export const fround = Math.fround;
+export const wrap = (x, bits) => (x << (32 - bits)) >> (32 - bits);
+const nonzero = (b) => { if (b === 0) throw trapped("division by zero"); };
+export const divide = (a, b) => { nonzero(b); return Math.floor(a / b); };
+const divideInto = (type) => (a, b) => { nonzero(b); return type(Math.trunc(a / b)); };
+export const dividei8 = divideInto(i8);
+export const dividei16 = divideInto(i16);
+export const dividei32 = divideInto(i32);
+export const remainder = (a, b) => { nonzero(b); return (a % b) + 0; };
+export const shift = (n, bits, traps) => {
+  if (n >= 0 && n < bits) return n;
+  if (traps) throw trapped(`shift by $${n} of a $${bits}-bit integer`);
+  return n & (bits - 1);
+};
+/** The low bits of a BigInt, as an integer of the type. */
+const fromBig = (x, type) => fit(type.low < 0 ? BigInt.asIntN(type.bits, x) : BigInt.asUintN(type.bits, x));
+/** The bits of an integer, as a BigInt that is not negative. */
+const raw = (x, type) => BigInt.asUintN(type.bits, BigInt(x));
+const bothNumbers = (a, b) => typeof a === "number" && typeof b === "number";
+const isWord = (x) => typeof x === "number" && x >= 0;
+export const shiftLeft = (a, n, type) => {
+  const x = typeof a === "number" ? a * 2 ** n : EXACT + 1;
+  return x >= -EXACT && x <= EXACT ? x : fromBig(BigInt(a) << BigInt(n), type);
+};
+export const shiftRight = (a, n) => (typeof a === "number" ? Math.floor(a / 2 ** n) : fit(a >> BigInt(n)));
+const HALF = 2 ** 32;
+export const bits = (op, a, b, type) => {
+  if (isWord(a) && isWord(b)) {
+    const [p, q] = [Math.floor(a / HALF), Math.floor(b / HALF)];
+    if (op === "&") return (p & q) * HALF + ((a & b) >>> 0);
+    return op === "|" ? (p | q) * HALF + ((a | b) >>> 0) : (p ^ q) * HALF + ((a ^ b) >>> 0);
+  }
+  const x = BigInt(a);
+  const y = BigInt(b);
+  return fromBig(op === "&" ? x & y : op === "|" ? x | y : x ^ y, type);
+};
+export const flip = (a, type) => fromBig(~BigInt(a), type);
+// Checked 64-bit arithmetic.
+export const add = (a, b, type = u64) => {
+  if (bothNumbers(a, b)) { const x = a + b; if (x <= EXACT && x >= type.least) return x; }
+  return type(BigInt(a) + BigInt(b));
+};
+export const sub = (a, b, type = u64) => {
+  if (bothNumbers(a, b)) { const x = a - b; if (x <= EXACT && x >= type.least) return x; }
+  return type(BigInt(a) - BigInt(b));
+};
+export const mul = (a, b, type = u64) => {
+  if (bothNumbers(a, b)) { const x = a * b; if (x <= EXACT && x >= type.least) return x + 0; }
+  return type(BigInt(a) * BigInt(b));
+};
+export const div = (a, b, type = u64) => { nonzero(b); return bothNumbers(a, b) ? Math.trunc(a / b) + 0 : type(BigInt(a) / BigInt(b)); };
+export const rem = (a, b) => { nonzero(b); return bothNumbers(a, b) ? (a % b) + 0 : fit(BigInt(a) % BigInt(b)); };
+/** Arithmetic on the low 64 bits. */
+export const wrapping = (op, a, b, type) => {
+  if (bothNumbers(a, b)) {
+    const x = op === "+" ? a + b : op === "-" ? a - b : a * b;
+    if (x <= EXACT && x >= type.least) return x + 0;
+  }
+  const p = BigInt(a);
+  const q = BigInt(b);
+  return fromBig(op === "+" ? p + q : op === "-" ? p - q : p * q, type);
+};
+/** An integer conversion, which keeps the low bits. */
+export const cast = (x, type) => (x >= type.low && x <= type.high ? x : fromBig(BigInt(x), type));
+export const saturate = (x, type) => {
+  if (Number.isNaN(x)) return 0;
+  if (type.bits < 64) return Math.trunc(Math.min(Math.max(x, type.low), type.high)) + 0;
+  return x <= type.low ? fit(BigInt(type.low)) : x >= type.high ? type.high : fit(BigInt(Math.trunc(x)));
+};
+export const leadingZeros = (x, type) => (x === 0 ? type.bits : type.bits - raw(x, type).toString(2).length);
+export const trailingZeros = (x, type) => {
+  if (x === 0) return type.bits;
+  if (type.bits <= 32) return 31 - Math.clz32(x & -x);
+  const digits = raw(x, type).toString(2);
+  return digits.length - 1 - digits.lastIndexOf("1");
+};
+export const popcount = (x, type) => raw(x, type).toString(2).replaceAll("0", "").length;
+export const rotate = (x, by, type, left) => {
+  const n = Number(BigInt.asUintN(32, BigInt(by)) % BigInt(type.bits));
+  const k = left ? n : (type.bits - n) % type.bits;
+  if (type === u32) return ((x << k) | (x >>> (32 - k))) >>> 0;
+  return fromBig((raw(x, type) << BigInt(k)) | (raw(x, type) >> BigInt(type.bits - k)), type);
+};
+export const multiplyHigh = (a, b, type) => fromBig((BigInt(a) * BigInt(b)) >> BigInt(type.bits), type);
+export const carry = (a, b, more, type, down) => {
+  const x = down ? BigInt(a) - BigInt(b) - BigInt(more) : BigInt(a) + BigInt(b) + BigInt(more);
+  return [fromBig(x, type), x < type.low || x > type.high];
+};
+export const carryless = (a, b) => {
+  let out = 0n;
+  for (let x = BigInt(a), y = BigInt(b); y > 0n; x <<= 1n, y >>= 1n) if (y & 1n) out ^= x;
+  return fromBig(out, u64);
+};
+
+// Values as bytes, the low one first.
+const scratch = new DataView(new ArrayBuffer(8));
+const put = (x, type) => scratch[`set$${type.kind}`](0, type.kind.startsWith("Big") ? BigInt(x) : x, true);
+const taken = (type, low = true) => { const x = scratch[`get$${type.kind}`](0, low); return typeof x === "bigint" ? fit(x) : x; };
+export const load = (bytes, at_, type) => {
+  const n = type.bits / 8;
+  span(bytes.length, at_, at_ + n);
+  for (let i = 0; i < n; i++) scratch.setUint8(i, bytes[at_ + i]);
+  return taken(type);
+};
+export const store = (bytes, at_, x, type) => {
+  const n = type.bits / 8;
+  span(bytes.length, at_, at_ + n);
+  put(x, type);
+  for (let i = 0; i < n; i++) bytes[at_ + i] = scratch.getUint8(i);
+};
+export const bitcast = (x, from, to) => { put(x, from); return taken(to); };
+export const swapBytes = (x, type) => { put(x, type); return taken(type, false); };
+/** Room in a byte list, whose length is its room. */
+export const grow = (bytes, used, room) => {
+  if (used > bytes.length) throw trapped(`index $${used} is past the end, $${bytes.length}`);
+  while (bytes.length < room) bytes.push(0);
+};
+export const copyItems = (to, at_, from, start, count) => {
+  if (at_ > to.length) throw trapped(`index $${at_} is past the end, $${to.length}`);
+  span(from.length, start, start + count);
+  const items = from.slice(start, start + count);
+  for (let i = 0; i < count; i++) to[at_ + i] = items[i];
+};
+export const tryPush = (xs, x) => { xs.push(x); return { $$: "Ok", value: undefined }; };
+export const zero = (xs) => { xs.fill(0); };
+
+// SIMD vectors: a list with an item per lane, which nothing changes.
+export const lanes = (f, a, b) => (Array.isArray(a) ? a : splat(a, b.length)).map((x, i) => f(x, Array.isArray(b) ? b[i] : b));
+export const splat = (x, n) => new Array(n).fill(x);
+export const loadSlice = (xs, from, n) => { span(xs.length, from, from + n); return Array.from(xs.slice(from, from + n)); };
+export const loadLanes = (bytes, from, n, type) => (type === u8 ? loadSlice(bytes, from, n) : splat(0, n).map((_, i) => load(bytes, from + (i * type.bits) / 8, type)));
+export const storeSlice = (v, xs, from) => { span(xs.length, from, from + v.length); v.forEach((x, i) => { xs[from + i] = x; }); };
+export const storeLanes = (v, bytes, from, type) => {
+  span(bytes.length, from, from + (v.length * type.bits) / 8);
+  v.forEach((x, i) => store(bytes, from + (i * type.bits) / 8, x, type));
+};
+export const movemask = (v) => {
+  let [low, high] = [0, 0];
+  for (let i = 0; i < v.length; i++) if (v[i]) { if (i < 32) low += 2 ** i; else high += 2 ** (i - 32); }
+  return high * HALF + low <= EXACT ? high * HALF + low : (BigInt(high) << 32n) + BigInt(low);
+};
+export const select = (mask, yes, no) => mask.map((on, i) => (on ? yes[i] : no[i]));
+export const swizzle = (table, index) => index.map((x, i) => (x < 16 ? table[i - (i % 16) + x] : 0));
+export const align = (a, b, k) => { span(a.length, k, a.length); return [...a.slice(k), ...b.slice(0, k)]; };
+export const sumLanes = (v, type) => (type.low === undefined ? v.reduce((a, b) => a + b) : fromBig(v.reduce((a, b) => a + BigInt(b), 0n), type));
+export const clampSum = (a, b, sign, type) => a.map((x, i) => {
+  const sum = BigInt(x) + BigInt(sign) * BigInt(b[i]);
+  return sum < type.low ? fit(BigInt(type.low)) : sum > type.high ? fit(BigInt(type.high)) : fit(sum);
+});
+/** Each lane of `sums` grows by the products of its share of `a` and `b`. */
+export const dot = (sums, a, b, type) => {
+  const n = a.length / sums.length;
+  return sums.map((x, i) => { for (let k = i * n; k < i * n + n; k++) x += a[k] * b[k]; return cast(x, type); });
+};
+export const compress = (v, mask) => { const kept = v.filter((_, i) => mask[i]); return [...kept, ...splat(0, v.length - kept.length)]; };
+
+// Options. `undefined` is None, and a `Some` that could look like it carries a mark.
+export class Some { constructor(value) { this.value = value; } }
+export const some = (x) => (x == null || x instanceof Some ? new Some(x) : x);
+export const held = (x) => (x instanceof Some ? out(x, "value") : x);
+
+// Arrays.
+export const at = (xs, i) => {
+  if (i >= 0 && i < xs.length) return xs[i];
+  throw trapped(`index $${i} is past the end, $${xs.length}`);
+};
+export const setAt = (xs, i, x) => { at(xs, i); xs[i] = x; };
+export const withItem = (xs, i, x) => { at(xs, i); const out = xs.slice(); out[i] = x; return out; };
+export const pop = (xs) => { if (xs.length === 0) throw trapped("pop of an empty list"); return xs.pop(); };
+export const swap = (xs, i, j) => { const x = at(xs, i); xs[i] = at(xs, j); xs[j] = x; };
+export const truncate = (xs, n) => { if (n < xs.length) xs.length = n; };
+export const take = at;
+export const filled = (x, n) => (typeof x === "object" ? Array.from({ length: n }, () => share(x)) : new Array(n).fill(x));
+export const range = (from, to) => Array.from({ length: Math.max(0, to - from) }, (_, i) => from + i);
+const span = (length, from, to) => { if (from > to || to > length) throw trapped(`slice $${from}..$${to} of $${length}`); };
+export const part = (xs, from, to) => {
+  span(xs.length, from, to);
+  if (from === 0 && to === xs.length) return xs;
+  return xs instanceof Uint8Array ? xs.subarray(from, to) : xs.slice(from, to);
+};
+/** A slice whose writes land in the list it came from. */
+export const window = (xs, from, to) => {
+  span(xs.length, from, to);
+  if (from === 0 && to === xs.length) return xs;
+  const place = (key) => (typeof key === "string" && /^[0-9]+$$/.test(key) ? Number(key) + from : key);
+  return new Proxy(new Array(to - from), {
+    get: (own, key) => (key === "length" ? to - from : typeof place(key) === "number" ? xs[place(key)] : own[key]),
+    set: (_, key, x) => { xs[place(key)] = x; return true; },
+    has: (own, key) => (typeof place(key) === "number" ? Number(key) < to - from : key in own),
+  });
+};
+export const sort = (xs, compare) => {
+  const items = Array.from(xs, (x) => x).sort((a, b) => ({ Less: -1, Equal: 0, Greater: 1 })[compare(a, b)]);
+  items.forEach((x, i) => { xs[i] = x; });
+};
+export const reverse = (xs) => { xs.reverse(); };
+export const contains = (xs, x, eq) => xs.some((y) => eq.eq(y, x));
+export const find = (xs, wanted, copy) => { for (const x of xs) if (wanted(x)) return some(copy(x)); return undefined; };
+export const get = (xs, i, copy) => (i < xs.length ? some(copy(xs[i])) : undefined);
+export const entries = (map, copyKey, copyValue) => map.keyList.map((key, i) => [copyKey(key), copyValue(map.valueList[i])]);
+export const filter = (xs, keep, copy) => { const out = xs.filter((x) => keep(x)); return copy === same ? out : out.map((x) => copy(x)); };
+
+// Places and copies.
+/** A `mut` borrow of a value JavaScript copies. */
+export const ref = (get, set) => ({ get v() { return get(); }, set v(x) { set(x); } });
+/** A `mut` borrow of an object someone else owns: changes show there, and a new value is written over it. */
+export const lent = (x) => ({ get v() { return x; }, set v(y) { assign(x, y); }, out: () => detach(x) });
+/** The value of a place that is about to get a new one. */
+export const takeOut = (place) => (place.out ? place.out() : place.v);
+export const replace = (place, x) => { const old = takeOut(place); place.v = x; return old; };
+export const same = (x) => x;
+export const isList = (x) => Array.isArray(x);
+const isPlain = (x) => Object.getPrototypeOf(x) === Object.prototype && !("$$$$typeof" in x);
+// A copy shares its parts with the original, and `shared` holds each part that has two holders.
+const shared = new WeakSet();
+/** The copy of a part: the same object, marked. */
+export const share = (x) => { if (typeof x === "object" && x !== null) shared.add(x); return x; };
+/** A copy one level deep: what is below stays the same object until someone changes it. */
+export const clone = (x) => {
+  if (typeof x !== "object" || x === null) return x;
+  if (Array.isArray(x)) { const out = x.slice(); out.forEach(share); return out; }
+  if (x instanceof Some) return new Some(share(x.value));
+  if (x instanceof BloodMap) return x.copy();
+  if (x instanceof Bytes) return x.slice();
+  if (!isPlain(x)) return x;
+  for (const key in x) share(x[key]);
+  return { ...x };
+};
+const part_ = (from, key) => (typeof key === "number" ? at(from, key) : from[key]);
+/** The part to change: one with two holders is copied first. */
+export const own = (from, key) => { const x = part_(from, key); return shared.has(x) ? (from[key] = clone(x)) : x; };
+/** The part that moves out: what a value with two holders holds has two holders. */
+export const out = (from, key) => (shared.has(from) ? share(part_(from, key)) : part_(from, key));
+/** A value that is about to change in place. */
+export const mine = (x) => (shared.has(x) ? clone(x) : x);
+/** Gives an object someone holds a new content. */
+export const assign = (to, given) => {
+  if (to === given) return;
+  const from = mine(given);
+  if (Array.isArray(to)) { const items = from.slice(); to.length = 0; for (const x of items) to.push(x); return; }
+  if (to instanceof BloodMap) { to.become(from); return; }
+  for (const key in to) delete to[key];
+  Object.assign(to, from);
+};
+/** The content of an object that is about to get a new one. */
+export const detach = (x) => {
+  if (Array.isArray(x)) return x.slice();
+  if (x instanceof BloodMap) return new x.constructor().become(x);
+  return Object.assign(Object.create(Object.getPrototypeOf(x)), x);
+};
+
+// Text. Blood counts UTF-8 bytes, JavaScript counts UTF-16 units; they agree on ASCII.
+// The last text looked into is kept, since a loop over one asks for it at every step.
+let lastText = "";
+let lastAscii = true;
+let lastBytes;
+const isAscii = (s) => {
+  if (s !== lastText) { lastText = s; lastAscii = !/[^\\x00-\\x7f]/.test(s); lastBytes = undefined; }
+  return lastAscii;
+};
+/** Bytes to look at. What is made of them is an ordinary list. */
+export class Bytes extends Uint8Array {
+  map(f) { return Array.from(this, (x, i) => f(x, i)); }
+  filter(f) { return Array.from(this).filter((x) => f(x)); }
+  slice(from, to) { return Array.from(this.subarray(from, to)); }
+}
+export const bytes = (x) => new Bytes(x.buffer, x.byteOffset, x.length);
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+const bytesOf = (s) => bytes(encoder.encode(s));
+export const encoded = (s) => { isAscii(s); return (lastBytes ??= bytesOf(s)); };
+export const decoded = (bytes) => decoder.decode(bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes));
+export const byteLength = (s) => (isAscii(s) ? s.length : encoded(s).length);
+export const byteAt = (s, i) => (isAscii(s) && i >= 0 && i < s.length ? s.charCodeAt(i) : at(encoded(s), i));
+export const sliceText = (s, from, to) => {
+  if (isAscii(s)) { span(s.length, from, to); return s.slice(from, to); }
+  const b = encoded(s);
+  span(b.length, from, to);
+  if ((b[from] & 0xc0) === 0x80 || (b[to] & 0xc0) === 0x80) throw trapped("a slice inside a character");
+  return decoder.decode(b.subarray(from, to));
+};
+const SPACE = "[\\\\t\\\\n\\\\f\\\\r ]";
+const START = new RegExp(`^$${SPACE}+`);
+const words_ = new RegExp(`$${SPACE}+`);
+export const trimStart = (s) => s.replace(START, "");
+export const trimEnd = (s) => { let n = s.length; while (n > 0 && "\\t\\n\\f\\r ".includes(s[n - 1])) n--; return s.slice(0, n); };
+export const trim = (s) => trimEnd(trimStart(s));
+export const words = (s) => { const t = trim(s); return t === "" ? [] : t.split(words_); };
+export const split = (s, by) => (by === "" ? [s] : s.split(by));
+export const lines = (s) => { const out = s.split("\\n"); if (out[out.length - 1] === "") out.pop(); return out.map((x) => (x.endsWith("\\r") ? x.slice(0, -1) : x)); };
+export const replaceText = (s, from, to) => (from === "" ? s : s.split(from).join(to));
+export const findText = (s, what, from) => {
+  const head = from === 0 ? "" : sliceText(s, 0, from);
+  const i = s.indexOf(what, head.length);
+  if (i < 0) throw fail("std.NotFound", {});
+  return byteLength(s.slice(0, i));
+};
+export const lower = (s) => s.replace(/[A-Z]+/g, (x) => x.toLowerCase());
+export const upper = (s) => s.replace(/[a-z]+/g, (x) => x.toUpperCase());
+export const compareText = (a, b) => {
+  if (a === b) return "Equal";
+  const x = bytesOf(a);
+  const y = bytesOf(b);
+  for (let i = 0; i < x.length && i < y.length; i++) if (x[i] !== y[i]) return x[i] < y[i] ? "Less" : "Greater";
+  return x.length < y.length ? "Less" : "Greater";
+};
+const malformed = (s, i) => fail("std.Malformed", { at: byteLength(s.slice(0, i)) });
+export const parseWhole = (s, type) => {
+  const sign = s[0] === "+" || (s[0] === "-" && type.low < 0) ? 1 : 0;
+  const digits = /^[0-9]*/.exec(s.slice(sign))[0].length;
+  if (digits === 0 || sign + digits < s.length) throw malformed(s, sign + digits);
+  const n = BigInt(s.slice(sign));
+  const x = s[0] === "-" ? -n : n;
+  if (x < type.low || x > type.high) throw fail("std.Overflow", {});
+  return fit(x);
+};
+export const parseFloating = (s) => {
+  const special = /^([+-]?)(inf|infinity|nan)$$/i.exec(s);
+  if (special) return special[2].toLowerCase() === "nan" ? NaN : special[1] === "-" ? -Infinity : Infinity;
+  const part = /^[+-]?([0-9]+\\.?[0-9]*|\\.[0-9]+)?/.exec(s);
+  if (part[1] === undefined) throw malformed(s, part[0].length);
+  const rest = /^[eE][+-]?[0-9]*/.exec(s.slice(part[0].length));
+  if (rest && !/[0-9]$$/.test(rest[0])) throw malformed(s, part[0].length + rest[0].length);
+  const end = part[0].length + (rest ? rest[0].length : 0);
+  if (end < s.length) throw malformed(s, end);
+  return Number(s);
+};
+const layout = (x, digits, least = -4) => {
+  if (Number.isNaN(x)) return "NaN";
+  if (!Number.isFinite(x)) return x > 0 ? "inf" : "-inf";
+  if (Object.is(x, -0)) return "-0.0";
+  const [body, power] = digits.split("e");
+  const e = Number(power);
+  if (e < least || e >= 16) return `$${body}e$${e}`;
+  const minus = body.startsWith("-") ? "-" : "";
+  const d = body.replace(/[-.]/g, "");
+  if (e < 0) return `$${minus}0.$${"0".repeat(-e - 1)}$${d}`;
+  return d.length <= e + 1 ? `$${minus}$${d.padEnd(e + 1, "0")}.0` : `$${minus}$${d.slice(0, e + 1)}.$${d.slice(e + 1)}`;
+};
+export const floatText = (x) => layout(x, x.toExponential());
+export const float32Text = (x) => {
+  const back = (digits) => Math.fround(Number(digits)) === x;
+  for (let n = 0; n < 9; n++) {
+    const near = x.toExponential(n);
+    // Between two equally near ones the last digit is even; `toExponential` gives the larger.
+    const cut = /^(-?[0-9.]+?)50*(e.*)$$/.exec(x.toExponential(Math.min(100, n + 60)));
+    const [, body, power] = cut ?? [];
+    const even = cut && body.replace(/[-.]/g, "").length === n + 1 && /[02468]\\.?$$/.test(body) ? body + power : near;
+    // A power of two has more room above it, where a farther one can be the only one that fits.
+    const [m, e] = near.replace(".", "").split("e");
+    const above = Number(`$${Number(m) + Math.sign(x)}e$${e - n}`).toExponential(n);
+    const digits = [even, near, above].find(back);
+    if (digits) return layout(x, digits.replace(/\\.?0+e/, "e"));
+  }
+  return layout(x, x.toExponential());
+};
+
+/** Numbers win over NaN, and -0 is less than 0. */
+export const least = (a, b) => (a !== a ? b : b !== b ? a : Math.min(a, b));
+export const greatest = (a, b) => (a !== a ? b : b !== b ? a : Math.max(a, b));
+export const round = (x) => { const w = Math.trunc(x); const rest = x - w; return rest >= 0.5 ? w + 1 : rest <= -0.5 ? w - 1 : w; };
+export const power = (x, y) => (x === 1 || (x === -1 && Math.abs(y) === Infinity) ? 1 : x ** y);
+/** `digits` after the point, a tie going away from zero. */
+export const fixed = (x, digits) => {
+  if (!Number.isFinite(x)) return floatText(x);
+  const n = Math.min(digits, 18);
+  const text = Math.abs(x) < 1e21 ? x.toFixed(n) : BigInt(x) + (n > 0 ? `.$${"0".repeat(n)}` : "");
+  return Object.is(x, -0) ? `-$${text}` : text;
+};
+/** Counts the characters of a text, each of which may be more than one unit. */
+export const charCount = (s) => { let n = 0; for (const _ of s) n++; return n; };
+export const countText = (s, what) => (what === "" ? 0 : s.split(what).length - 1);
+export const findLastText = (s, what) => {
+  const i = s.lastIndexOf(what);
+  if (i < 0) throw fail("std.NotFound", {});
+  return byteLength(s.slice(0, i));
+};
+export const matchesAt = (s, from, what) => (isAscii(s) ? s.startsWith(what, from) && from <= s.length : matchBytes(encoded(s), from, bytesOf(what)));
+const matchBytes = (xs, from, ys) => from + ys.length <= xs.length && ys.every((y, i) => xs[from + i] === y);
+// Scans over bytes.
+export const findByte = (xs, from, to, ...wanted) => { let i = from; while (i < to && !wanted.includes(xs[i])) i++; return i; };
+export const countByte = (xs, x) => { let n = 0; for (const y of xs) if (y === x) n++; return n; };
+export const findBytes = (xs, from, to, ys) => { for (let i = from; i + ys.length <= to; i++) if (matchBytes(xs, i, ys)) return i; return to; };
+export const findOption = (i) => (i < 0 ? undefined : i);
+export const copyBytes = (to, from, n) => { if (n <= to.length && n <= from.length) for (let i = 0; i < n; i++) to[i] = from[i]; };
+const isSpace = (c) => c === 32 || c === 10 || c === 13 || c === 9;
+export const skipSpace = (xs, at_) => { let i = at_; while (i < xs.length && isSpace(xs[i])) i++; return i; };
+/** Where JSON text needs an escape, a quote or a decision: from `high` on, a byte stops it too. */
+export const jsonStop = (xs, from, high) => { let i = from; while (i < xs.length && xs[i] >= 32 && xs[i] !== 34 && xs[i] !== 92 && xs[i] < high) i++; return Math.max(i, Math.min(from, xs.length)); };
+/** Writes what fits of a text at `at_`, and gives the place after all of it. */
+export const putText = (out, at_, text) => {
+  const bytes = typeof text !== "string" ? text : isAscii(text) ? undefined : encoded(text);
+  const n = bytes?.length ?? text.length;
+  for (let i = 0; i < n && at_ + i < out.length; i++) out[at_ + i] = bytes ? bytes[i] : text.charCodeAt(i);
+  return at_ + n;
+};
+/** The same for a place someone holds. */
+export const putNext = (out, place, text) => { place.v = putText(out, place.v, text); };
+export const jsonNumber = (x) => (Number.isFinite(x) ? layout(x, x.toExponential(), -5).replace(/e(?=[0-9])/, "e+") : "null");
+/** The first byte that is not UTF-8, or -1. */
+export const badUtf8 = (xs) => {
+  for (let i = 0; i < xs.length; ) {
+    const a = xs[i];
+    if (a < 0x80) { i++; continue; }
+    const n = a >= 0xc2 && a < 0xe0 ? 2 : a >= 0xe0 && a < 0xf0 ? 3 : a >= 0xf0 && a < 0xf5 ? 4 : 0;
+    if (n === 0) return i;
+    const [low, high] = [a === 0xe0 ? 0xa0 : a === 0xf0 ? 0x90 : 0x80, a === 0xed ? 0x9f : a === 0xf4 ? 0x8f : 0xbf];
+    if (i + 1 >= xs.length || xs[i + 1] < low || xs[i + 1] > high) return i + 1;
+    for (let k = 2; k < n; k++) if ((xs[i + k] & 0xc0) !== 0x80) return i + k;
+    i += n;
+  }
+  return -1;
+};
+export const checkUtf8 = (xs) => { const i = badUtf8(xs); if (i >= 0) throw fail("std.Malformed", { at: i }); };
+export const fromUtf8 = (xs) => { checkUtf8(xs); return decoded(xs); };
+
+// Digests.
+const primes = (n) => { const out = []; for (let x = 2; out.length < n; x++) if (out.every((p) => x % p)) out.push(x); return out; };
+let sha256Table;
+export const sha256Blocks = (state, blocks) => {
+  // The first 32 bits of the fraction of each prime's cube root.
+  sha256Table ??= primes(64).map((p) => { let root = 0n; for (let bit = 1n << 35n; bit > 0n; bit >>= 1n) if ((root + bit) ** 3n <= BigInt(p) << 96n) root += bit; return Number(BigInt.asIntN(32, root)); });
+  const w = new Int32Array(64);
+  const turn = (x, n) => (x >>> n) | (x << (32 - n));
+  for (let at_ = 0; at_ + 64 <= blocks.length; at_ += 64) {
+    for (let i = 0; i < 16; i++) w[i] = (blocks[at_ + 4 * i] << 24) | (blocks[at_ + 4 * i + 1] << 16) | (blocks[at_ + 4 * i + 2] << 8) | blocks[at_ + 4 * i + 3];
+    for (let i = 16; i < 64; i++) w[i] = w[i - 16] + w[i - 7] + (turn(w[i - 15], 7) ^ turn(w[i - 15], 18) ^ (w[i - 15] >>> 3)) + (turn(w[i - 2], 17) ^ turn(w[i - 2], 19) ^ (w[i - 2] >>> 10));
+    let [a, b, c, d, e, f, g, h] = state;
+    for (let i = 0; i < 64; i++) {
+      const x = (h + (turn(e, 6) ^ turn(e, 11) ^ turn(e, 25)) + ((e & f) ^ (~e & g)) + sha256Table[i] + w[i]) | 0;
+      const y = ((turn(a, 2) ^ turn(a, 13) ^ turn(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+      [a, b, c, d, e, f, g, h] = [(x + y) | 0, a, b, c, (d + x) | 0, e, f, g];
+    }
+    [a, b, c, d, e, f, g, h].forEach((x, i) => { state[i] = (state[i] + x) >>> 0; });
+  }
+};
+export const crc32 = (crc, bytes) => {
+  let x = ~crc;
+  for (const b of bytes) { x ^= b; for (let k = 0; k < 8; k++) x = x & 1 ? (x >>> 1) ^ 0xedb88320 : x >>> 1; }
+  return ~x >>> 0;
+};
+const putByKey = (xs, keys, compare) => {
+  const items = Array.from(xs, (x, i) => ({ x, key: keys[i] }));
+  sort(items, (a, b) => compare(a.key, b.key));
+  items.forEach((item, i) => { xs[i] = item.x; });
+};
+// One item is in its place whatever its key is, so nobody asks for it.
+export const sortByKey = (xs, key, compare) => { if (xs.length > 1) putByKey(xs, Array.from(xs, (x) => key(x)), compare); };
+export const retain = (xs, keep) => {
+  let kept = 0;
+  let i = 0;
+  // What `keep` refused is gone even when it fails.
+  try { for (; i < xs.length; i++) if (keep(xs[i])) { const x = xs[i]; xs[kept++] = x; } } finally { xs.splice(kept, i - kept); }
+};
+
+// Traits of the built-in types.
+export const eqScalar = { eq: (a, b) => a === b };
+export const showScalar = { show: String };
+export const showFloat = { show: floatText };
+export const showFloat32 = { show: float32Text };
+export const ordScalar = {
+  cmp: (a, b) => {
+    if (a < b) return "Less";
+    if (a > b) return "Greater";
+    // A NaN comes after every number.
+    return a === b || (a !== a && b !== b) ? "Equal" : a !== a ? "Greater" : "Less";
+  },
+  unordered: (x) => x !== x,
+};
+export const ordText = { cmp: compareText, unordered: () => false };
+
+export const eqItems = (a, b, item) => a.length === b.length && a.every((x, i) => item.eq(x, b[i]));
+export const cmpItems = (a, b, item) => {
+  for (let i = 0; i < a.length && i < b.length; i++) {
+    const order = item.cmp(a[i], b[i]);
+    if (order !== "Equal") return order;
+  }
+  return ordScalar.cmp(a.length, b.length);
+};
+
+/** Where a map says a key is not. */
+export const NO_ENTRY = 4294967295;
+/** The place of the text these bytes are, if they are one. */
+export const seekBytes = (map, bytes) => (badUtf8(bytes) < 0 ? map.seek(decoded(bytes)) : NO_ENTRY);
+// What tells keys apart: a text of all their parts, or the scalar itself. A NaN is no other key.
+const partText = (x) => {
+  if (x !== x) throw trapped("NaN");
+  if (typeof x === "string") return JSON.stringify(x);
+  if (typeof x !== "object" || x === null) return x === 0 ? "0" : String(x);
+  if (Array.isArray(x)) return `[$${x.map(partText).join()}]`;
+  if (x instanceof Some) return `<$${partText(x.value)}>`;
+  let out = "";
+  // JavaScript may write the fields in another order, or leave out one that is `None`.
+  for (const field of Object.keys(x).sort()) if (x[field] !== undefined) out += `$${field}:$${partText(x[field])},`;
+  return `{$${out}}`;
+};
+const keyName = (key) => {
+  if (key === key && (typeof key !== "object" || key === null)) return key;
+  try { return partText(key); } catch { return Symbol("NaN"); }
+};
+/** Lets a map tell its keys apart by the `Eq` and `Hash` someone wrote for them. */
+export const by = (map, eq, hash) => {
+  if (!hash.plain && !map.hash) { map.eq = eq; map.hash = hash; map.alike = new Map(); }
+  return map;
+};
+/** `std.Map`: by value, and in Blood's order. JavaScript can use it as it does a `Map`. */
+export class BloodMap {
+  keyList = [];
+  valueList = [];
+  /** The name of each key, and where the key with that name is. */
+  names = [];
+  index = new Map();
+  constructor(entries = []) { for (const [key, value] of entries) this.set(key, value); }
+  name(key) {
+    if (!this.hash) return keyName(key);
+    // Keys with the same hash share a list of names.
+    const hash = this.hash.hash(key);
+    return this.alike.get(hash)?.find((name) => this.eq.eq(this.keyList[this.index.get(name)], key)) ?? { hash };
+  }
+  find(key) { return this.index.get(this.name(key)); }
+  has(key) { return this.find(key) !== undefined; }
+  get(key) { const i = this.find(key); return i === undefined ? undefined : some(this.valueList[i]); }
+  need(key) { return this.valueList[this.place(key)]; }
+  /** Puts the value in the key's place, or at the end, and gives the place. */
+  put(key, value) {
+    const name = this.name(key);
+    const i = this.index.get(name);
+    if (i !== undefined) { this.valueList[i] = value; return i; }
+    if (this.hash) this.alike.set(name.hash, [...(this.alike.get(name.hash) ?? []), name]);
+    this.index.set(name, this.keyList.length);
+    this.names.push(name);
+    this.keyList.push(key);
+    this.valueList.push(value);
+    return this.keyList.length - 1;
+  }
+  set(key, value) { this.put(key, value); return this; }
+  get size() { return this.keyList.length; }
+  get [Symbol.toStringTag]() { return this.constructor.name; }
+  delete(key) { const had = this.has(key); this.remove(key); return had; }
+  keys() { return this.keyList.values(); }
+  values() { return this.valueList.values(); }
+  entries() { return this.keyList.map((key, i) => [key, this.valueList[i]]).values(); }
+  [Symbol.iterator]() { return this.entries(); }
+  forEach(f) { this.each((key, value) => f(value, key, this)); }
+  toJSON() { return this.keyList.every((key) => typeof key !== "object") ? Object.fromEntries(this) : [...this]; }
+  /** A `Set` is its map. */
+  get map() { return this; }
+  /** Where an `OrderedMap` puts its entries, when that is not where they are. */
+  get order() { return []; }
+  seek(key) { return this.find(key) ?? NO_ENTRY; }
+  place(key) { const i = this.find(key); if (i === undefined) throw fail("std.NotFound", {}); return i; }
+  ensure(key, make) { return this.find(key) ?? this.put(key, make()); }
+  orInsert(key, make, copy) { return copy(this.valueList[this.ensure(key, make)]); }
+  update(key, make, change) {
+    const i = this.find(key);
+    if (i === undefined) return this.put(key, make());
+    change(this.lend(i));
+    return i;
+  }
+  /** The value at a place, to change. */
+  lend(i) { return ref(() => own(this.valueList, i), (x) => { this.valueList[i] = x; }); }
+  replace(key, value) { const old = this.get(key); this.put(key, value); return old; }
+  /** Keeps the entries at these places, in this order. */
+  hold(places) {
+    const [names, keys, values] = [this.names, this.keyList, this.valueList];
+    this.clear();
+    for (const i of places) {
+      if (this.hash) this.alike.set(names[i].hash, [...(this.alike.get(names[i].hash) ?? []), names[i]]);
+      this.index.set(names[i], this.keyList.length);
+      this.names.push(names[i]);
+      this.keyList.push(keys[i]);
+      this.valueList.push(values[i]);
+    }
+  }
+  retain(keep) { this.hold([...this.keyList.keys()].filter((i) => keep(this.keyList[i], this.valueList[i]))); }
+  shiftRemove(key) {
+    const i = this.find(key);
+    if (i === undefined) return undefined;
+    const old = this.valueList[i];
+    this.hold([...this.keyList.keys()].filter((k) => k !== i));
+    return some(old);
+  }
+  remove(key) {
+    const i = this.find(key);
+    if (i === undefined) return undefined;
+    const [name, old] = [this.names[i], this.valueList[i]];
+    const [lastName, lastKey, lastValue] = [this.names.pop(), this.keyList.pop(), this.valueList.pop()];
+    this.index.delete(name);
+    if (this.hash) this.alike.set(name.hash, this.alike.get(name.hash).filter((x) => x !== name));
+    // The last entry fills the gap, as in Blood.
+    if (i < this.keyList.length) { this.names[i] = lastName; this.keyList[i] = lastKey; this.valueList[i] = lastValue; this.index.set(lastName, i); }
+    return some(old);
+  }
+  clear() { this.keyList = []; this.valueList = []; this.names = []; this.index = new Map(); if (this.hash) this.alike = new Map(); }
+  each(f) { this.keyList.forEach((key, i) => f(key, this.valueList[i])); }
+  /** Takes over what another map holds. */
+  become(from) { for (const part of ["keyList", "valueList", "names", "index", "eq", "hash", "alike"]) this[part] = from[part]; return this; }
+  copy() {
+    const out = new this.constructor().become(this);
+    out.keyList = clone(this.keyList);
+    out.valueList = clone(this.valueList);
+    out.names = this.names.slice();
+    out.index = new Map(this.index);
+    // `put` and `remove` make a new list for a hash, so the lists can be shared.
+    if (this.hash) out.alike = new Map(this.alike);
+    return out;
+  }
+}
+/** `std.Set`, a map of nothing. JavaScript can use it as it does a `Set`. */
+export class BloodSet extends BloodMap {
+  constructor(items = []) { super(); for (const item of items) this.add(item); }
+  insert(key) { const size = this.size; if (!this.has(key)) this.put(key, undefined); return this.size > size; }
+  add(key) { this.insert(key); return this; }
+  values() { return this.keys(); }
+  entries() { return this.keyList.map((key) => [key, key]).values(); }
+  [Symbol.iterator]() { return this.keys(); }
+  forEach(f) { this.each((key) => f(key, key, this)); }
+  toJSON() { return this.keyList; }
+}
+
+// Maps and sets put together. Each takes over the ones it is given, so what it keeps may have another holder.
+/** An empty map that tells its keys apart as this one does. */
+const like = (map) => (map.hash ? by(new BloodMap(), map.eq, map.hash) : new BloodMap());
+export const keepMembers = (from, others, mode) => { const out = mine(from); out.retain((key) => others.has(key) === (mode === "Present")); return out; };
+export const filterMap = (from, keep) => { const out = mine(from); out.retain(keep); return out; };
+export const mapValues = (from, f) => { const out = clone(from); out.valueList = out.valueList.map((x) => f(x)); return out; };
+/** The union, by a function that may pause; see `sortByKeyWith`. */
+export const unionWithBy = function* (call, a, b, combine) {
+  if (a.size === 0) return b;
+  if (b.size === 0) return a;
+  const [out, left] = [clone(a), clone(b)];
+  const also = new Set();
+  for (let i = 0; i < out.size; i++) {
+    const j = left.find(out.keyList[i]);
+    if (j !== undefined) { also.add(j); out.valueList[i] = yield* call(combine, out.valueList[i], left.valueList[j]); }
+  }
+  left.keyList.forEach((key, j) => { if (!also.has(j)) out.set(key, left.valueList[j]); });
+  return out;
+};
+export const unionWith = (a, b, combine) => unionWithBy(run, a, b, combine).next().value;
+export const intersectionWith = (a, b, combine) => {
+  const [first, second] = [clone(a), clone(b)];
+  const out = like(a);
+  const fewer = a.size <= b.size ? first : second;
+  fewer.each((key) => { const [i, j] = [first.find(key), second.find(key)]; if (i !== undefined && j !== undefined) out.set(key, combine(first.valueList[i], second.valueList[j])); });
+  return out;
+};
+
+// Tasks. A signal stops one: it ends at the wait it is in, and `fetch` ends with it.
+export const stopped = (signal) => signal?.aborted ?? false;
+/** What a wait gave, unless the task was stopped during it. */
+export const live = (signal, value) => { if (signal?.aborted) throw new BloodStop(); return value; };
+/** Whether a function is left for good, by a stop or a failure of someone else, and has to clean up. */
+export const leaving = (error) => !(error instanceof BloodTrap);
+/** A promise that ends with the task that waits for it, whatever made the promise. */
+export const until = (signal, promise) => {
+  if (!signal) return promise;
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(new BloodStop());
+    if (signal.aborted) stop();
+    signal.addEventListener("abort", stop, { once: true });
+    const end = (finish) => (x) => { signal.removeEventListener("abort", stop); finish(x); };
+    Promise.resolve(promise).then(end(resolve), end(reject));
+  });
+};
+/** Whether a task ended because that was asked for. Anything else is a bug, also in a cleanup. */
+const ended = (signal, error) => signal.aborted && (error instanceof BloodStop || error instanceof BloodError || error?.name === "AbortError");
+/** An effect that waits. React runs what this returns before it runs the effect again. */
+export const task = (run) => {
+  const own = new AbortController();
+  run(own.signal).catch((error) => { if (!ended(own.signal, error)) throw error; });
+  return () => own.abort();
+};
+/**
+ * Starts every arm, and gives what `settle` decides on. That stops the arms still running, and the
+ * answer comes once they have cleaned up. An arm that is done keeps its signal, and what it fetched.
+ */
+const together = (signal, arms, settle) => new Promise((resolve, reject) => {
+  if (signal?.aborted) { reject(new BloodStop()); return; }
+  const running = new Set();
+  let left = arms.length;
+  let answer;
+  const decide = (finish) => (x) => {
+    if (answer) return;
+    answer = () => finish(x);
+    for (const own of running) own.abort();
+  };
+  const stop = () => decide(reject)(new BloodStop());
+  signal?.addEventListener("abort", stop);
+  const [done, failed] = settle(decide(resolve), decide(reject));
+  const owns = arms.map(() => { const own = new AbortController(); running.add(own); return own; });
+  arms.forEach((arm, i) => {
+    const end = (tell) => (x) => {
+      running.delete(owns[i]);
+      left--;
+      // A bug is told at once.
+      if (x instanceof BloodTrap) { decide(reject)(x); reject(x); } else tell(x, i, left);
+      if (left === 0) { signal?.removeEventListener("abort", stop); answer(); }
+    };
+    (async () => arm(owns[i].signal))().then(end(done), end(failed));
+  });
+});
+export const all = (signal, arms) => together(signal, arms, (give, fail) => {
+  const out = [];
+  return [(x, i, left) => { out[i] = x; if (left === 0) give(out); }, fail];
+});
+export const race = (signal, arms) => together(signal, arms, (give, fail) => [give, fail]);
+export const raceOk = (signal, arms) => together(signal, arms, (give, fail) => {
+  const errors = [];
+  return [give, (error, i, left) => { errors[i] = error; if (left === 0) fail(errors.find((x) => x !== undefined)); }];
+});
+/** `Promise.all`, for tasks one signal stops: it ends when each of them has. */
+export const every = async (tasks) => {
+  const ended = await Promise.allSettled(tasks);
+  const broken = ended.filter((x) => x.status === "rejected").map((x) => x.reason);
+  if (broken.length > 0) throw broken.find((x) => x instanceof BloodTrap) ?? broken[0];
+  return ended.map((x) => x.value);
+};
+const MAX_WAIT = 2 ** 31 - 1;
+const wait = (ns, signal) => new Promise((resolve) => {
+  const ms = Math.ceil(ns / 1e6);
+  const timer = setTimeout(() => { signal?.removeEventListener("abort", stop); resolve(true); }, Math.min(ms, MAX_WAIT));
+  const stop = () => { clearTimeout(timer); resolve(false); };
+  signal?.addEventListener("abort", stop, { once: true });
+});
+const Late = () => fail("std.tasks.Timeout", {});
+export const timeout = async (signal, ns, arm) => {
+  if (ns <= 0) throw Late();
+  return race(signal, [arm, async (own) => { await wait(ns, own); throw Late(); }]);
+};
+export const sleep = async (signal, { ns }) => {
+  if (stopped(signal) || (ns > 0 && !(await wait(ns, signal)))) throw fail("std.tasks.Cancelled", {});
+};
+/** `scope { .. }`: it ends when the tasks forked in it have. */
+class Scope {
+  tasks = [];
+  waiting = [];
+  running = 0;
+  own = new AbortController();
+  constructor(signal, limit) {
+    this.limit = limit ?? Infinity;
+    if (signal?.aborted) this.cancel();
+    signal?.addEventListener("abort", () => this.cancel(), { once: true, signal: this.own.signal });
+  }
+  get signal() { return this.own.signal; }
+  get stopped() { return this.own.signal.aborted; }
+  cancel() { this.own.abort(); }
+  async run(body) {
+    if (this.running >= this.limit) await new Promise((go) => this.waiting.push(go));
+    this.running++;
+    try { return await body(this.own.signal); } finally { this.running--; this.waiting.shift()?.(); }
+  }
+  async exit() {
+    for (const { reason } of await Promise.allSettled(this.tasks)) if (reason instanceof BloodTrap) throw reason;
+  }
+}
+class Task {
+  constructor(scope, outcome) { this.scope = scope; this.outcome = outcome; }
+  join() { return this.outcome; }
+  async joinOk() { return (await this.outcome).value; }
+  cancel() { this.scope.cancel(); }
+}
+export const scope = (signal, limit) => new Scope(signal, limit);
+export const fork = (scope, body) => {
+  const outcome = scope.run(body);
+  outcome.catch(() => {});
+  scope.tasks.push(outcome);
+  return new Task(scope, outcome);
+};
+
+/** A function that answers with a `Result`, as one whose promise is refused by an `Err`. */
+export const refusing = (f) => async (...args) => {
+  const result = await f(...args);
+  if (result.$$ === "Err") throw fail("js.Error", result.error);
+  return result.value;
+};
+
+// Iterators.
+/** What `next()` gave as an `Option`. */
+export const step = (got) => (got.done ? undefined : some(got.value));
+/** What an iterator has left, for a loop. */
+export const rest = (it) => ({ [Symbol.iterator]: () => it });
+/**
+ * A generator with something to run at its end, for the one around it: when JavaScript leaves that
+ * early, a stop ends this one at the `yield` it is in. What a cleanup yields is passed on, as from a
+ * `finally`.
+ */
+export const leavable = (it) => {
+  let left;
+  const run = (move) => {
+    try { return move(); } catch (error) {
+      if (left && error instanceof BloodStop) return { done: true, value: left.value };
+      throw error;
+    }
+  };
+  return {
+    [Symbol.iterator]() { return this; },
+    next: (x) => run(() => it.next(x)),
+    throw: (error) => run(() => it.throw(error)),
+    return: (value) => {
+      left = { value };
+      return run(() => it.throw(new BloodStop()));
+    },
+  };
+};
+const Generating = Object.getPrototypeOf(function* () {}).constructor;
+/** Runs a function that may be a generator. */
+export const run = function* (f, ...args) { return f instanceof Generating ? yield* f(...args) : f(...args); };
+/** Runs a function that may give a promise, for `waited`. */
+export const ask = function* (f, ...args) { return yield f(...args); };
+/** Runs a generator that yields promises, and gives it what they give. */
+export const waited = async (steps) => {
+  let got = steps.next();
+  while (!got.done) {
+    let x;
+    try { x = await got.value; } catch (error) { got = steps.throw(error); continue; }
+    got = steps.next(x);
+  }
+  return got.value;
+};
+// `std` functions given one that waits or yields. `call` is `ask` or `run`.
+export const sortByKeyWith = function* (call, xs, key, compare) {
+  if (xs.length < 2) return;
+  const keys = [];
+  for (const x of xs) keys.push(yield* call(key, x));
+  putByKey(xs, keys, compare);
+};
+export const orInsertWith = function* (call, map, key, make, copy) { return copy(map.valueList[map.find(key) ?? map.put(key, yield* call(make))]); };
+export const updateWith = function* (call, map, key, make, change) {
+  const i = map.find(key);
+  if (i === undefined) return map.put(key, yield* call(make));
+  yield* call(change, map.lend(i));
+  return i;
+};
+export const retainWith = function* (call, map, keep) {
+  const kept = [];
+  for (let i = 0; i < map.size; i++) if (yield* call(keep, map.keyList[i], map.valueList[i])) kept.push(i);
+  map.hold(kept);
+};
+export const filterMapWith = function* (call, from, keep) { const out = mine(from); yield* retainWith(call, out, keep); return out; };
+export const mapValuesWith = function* (call, from, f) {
+  const out = clone(from);
+  for (let i = 0; i < out.size; i++) out.valueList[i] = yield* call(f, out.valueList[i]);
+  return out;
+};
+/** The items a generator yields, which runs anew for each loop. */
+export const generator = (make) => ({
+  [Symbol.iterator]() {
+    const it = make();
+    return {
+      [Symbol.iterator]() { return this; },
+      next: () => it.next(),
+      // A loop that ends takes no more items, so those of a cleanup go nowhere.
+      return: (value) => { let got = it.return(value); while (!got.done) got = it.next(); return got; },
+    };
+  },
+});
+/** The items a task gives, which runs anew for each reader. It goes on when the reader asks for more, and stops when the reader leaves. */
+class Stream {
+  constructor(body) { this.body = body; }
+  [Symbol.asyncIterator]() {
+    const own = new AbortController();
+    const [asks, offers] = [[], []];
+    let running, goOn, broken;
+    let over = false;
+    const meet = () => {
+      while (asks.length > 0 && offers.length > 0) {
+        const { value, go } = offers.shift();
+        asks.shift().resolve({ done: false, value });
+        if (asks.length > 0) go(); else goOn = go;
+      }
+      if (!over || asks.length === 0) return;
+      if (broken) { asks.shift().reject(broken.error); broken = undefined; }
+      for (const { resolve } of asks.splice(0)) resolve({ done: true, value: undefined });
+    };
+    // Nobody takes what a cleanup gives.
+    const give = async (value) => { if (!own.signal.aborted) await new Promise((go) => { offers.push({ value, go }); meet(); }); };
+    const run = async () => {
+      try { await this.body({ give }, own.signal); } catch (error) { if (!ended(own.signal, error)) broken = { error }; }
+      over = true;
+      meet();
+    };
+    return {
+      [Symbol.asyncIterator]() { return this; },
+      next: () => new Promise((resolve, reject) => {
+        asks.push({ resolve, reject });
+        const go = goOn;
+        goOn = undefined;
+        go?.();
+        if (running || over) meet(); else running = run();
+      }),
+      return: async (value) => {
+        own.abort();
+        over ||= !running;
+        await running;
+        if (broken) { const { error } = broken; broken = undefined; throw error; }
+        return { done: true, value };
+      },
+    };
+  }
+}
+export const stream = (body) => new Stream(body);
+/** Takes the items of anything asynchronous one by one. */
+export const reader = (xs) => {
+  const reads = xs.getReader?.();
+  const it = reads ? { next: () => reads.read(), return: () => reads.cancel() } : (xs[Symbol.asyncIterator] ?? xs[Symbol.iterator]).call(xs);
+  let [waiting, over] = [false, false];
+  return {
+    next: async () => {
+      waiting = true;
+      try { const got = await it.next(); over ||= got.done; return step(got); } catch (error) { over = true; throw error; } finally { waiting = false; }
+    },
+    leave: async () => {
+      if (over) return;
+      over = true;
+      const end = Promise.resolve(it.return?.());
+      // A generator of JavaScript ends after the item it is at, which may never come.
+      if (waiting && !reads && !(xs instanceof Stream)) end.catch(() => {}); else await end;
+    },
+  };
+};
+
+// Layers.
+/** Gives the same object for the same arguments, so that React sees nothing new in it. */
+export const layer = (make) => {
+  const made = [];
+  return (...held) => {
+    let one = made.find((x) => x.held.every((y, i) => Object.is(y, held[i])));
+    if (!one) {
+      one = { held, layer: make(...held) };
+      made.push(one);
+      if (made.length > 50) made.shift();
+    }
+    return one.layer;
+  };
+};
+
+// Elements.
+/** Props for a spread, without the key and the ones left at their declared default. */
+export const props = (given, unset) => {
+  const out = {};
+  for (const key in given) if (key !== "key" && given[key] !== unset[key]) out[key] = given[key];
+  return out;
+};
+
+// Why a Wasm module built from Blood stopped, by the number it leaves behind.
+const TRAPS = ["", "integer overflow", "division by zero", "shift out of bounds", "index out of bounds", "a broken `requires`", "a broken `ensures`", "arena out of memory", "step budget exceeded", "failed assertion", "a slice inside a character"];
+/** Loads a Wasm module that answers requests, for `js.wasm`. */
+export const openWasm = async (url) => {
+  const files = url.protocol === "file:" ? globalThis.process?.getBuiltinModule?.("node:fs") : undefined;
+  const response = files ? undefined : await fetch(url);
+  if (response && !response.ok) throw new Error(`$${url}: the server answered $${response.status}`);
+  const module = await WebAssembly.compile(files ? files.readFileSync(url) : await response.arrayBuffer());
+  let reply;
+  let wasm;
+  const env = { blood_reply: (from, length) => { reply = new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, from >>> 0, length >>> 0)); } };
+  const start = (instance) => { wasm = instance.exports; wasm.__wasm_call_ctors?.(); };
+  start(await WebAssembly.instantiate(module, { env }));
+  const call = (request) => {
+    // One that stopped may have left its memory half written.
+    if (!wasm) start(new WebAssembly.Instance(module, { env }));
+    const bytes = new TextEncoder().encode(request);
+    const at_ = wasm.blood_alloc(bytes.length, 16) >>> 0;
+    if (at_ === 0) throw new Error("the Wasm module is out of memory");
+    new Uint8Array(wasm.memory.buffer, at_, bytes.length).set(bytes);
+    try {
+      wasm.blood_answer(at_, bytes.length);
+    } catch (error) {
+      const why = TRAPS[new DataView(wasm.memory.buffer).getUint32(wasm.__blood_last_trap_ptr() >>> 0, true)];
+      wasm = undefined;
+      throw new Error(`the Wasm module stopped: $${error instanceof WebAssembly.RuntimeError && why ? why : error.message}`);
+    }
+    wasm.blood_free(at_, bytes.length);
+    return reply;
+  };
+  return { call };
+};
+
+// Shared state. JavaScript runs one task at a time, so a lock is a flag and an atomic is a field.
+/** `std.cell.Cell` and `std.sync.Atomic`. */
+export class Cell { constructor(v) { this.v = v; } }
+export const exchange = (cell, wanted, next) => { const old = cell.v; const same_ = old === wanted; if (same_) cell.v = next; return [old, same_]; };
+export const fetchAnd = (cell, op, x, type) => {
+  const old = cell.v;
+  if (typeof old === "boolean") cell.v = op === "&" ? old && x : old || x;
+  else cell.v = op === "+" || op === "-" ? wrapping(op, old, x, type) : bits(op, old, x, type);
+  return old;
+};
+/** `std.sync.Mutex`. One left locked by a bug stays locked for good. */
+export class Mutex {
+  constructor(v) { this.v = v; this.held = false; this.poisoned = false; }
+  lock() { if (this.poisoned) throw trapped("a lock was left in the middle of a change"); if (this.held) throw trapped("locks what it holds already"); this.held = true; }
+  with(f) {
+    this.lock();
+    this.v = mine(this.v);
+    try { return f(this); } catch (error) { this.poisoned = error instanceof BloodTrap; throw error; } finally { this.held = false; }
+  }
+  tryWith(f) { return this.held ? undefined : some(this.with(f)); }
+  take() { this.lock(); return this.v; }
+}
+/** `std.sync.Shared`: a value with several owners, and how many there are. */
+export class Shared {
+  constructor(v) { this.v = v; this.count = 1; }
+  share() { this.count++; return this; }
+  release(drop, take = same) { if (--this.count === 0) { const x = take(this.v); drop?.(x); } }
+  unwrap(take = same) { return this.count === 1 ? { $$: "Ok", value: take(this.v) } : { $$: "Err", error: this }; }
+}
+export const takeMutex = (m) => m.take();
+export const takeCell = (c) => c.v;
+
+// The machine, in Node and Bun. A page has no files or processes.
+const nodeModule = (name) => globalThis.process?.getBuiltinModule?.(`node:$${name}`);
+const nodeFs = () => nodeModule("fs");
+// Errors have the numbers of Linux on every machine, in the order of `ERRNO_SPECS` in `std`.
+const ERRNOS = { EPERM: 1, ENOENT: 2, ESRCH: 3, EINTR: 4, EIO: 5, EBADF: 9, ECHILD: 10, EAGAIN: 11, ENOMEM: 12, EACCES: 13, EBUSY: 16, EEXIST: 17, EXDEV: 18, ENOTDIR: 20, EISDIR: 21, EINVAL: 22, ENFILE: 23, EMFILE: 24, ENOSPC: 28, ESPIPE: 29, EPIPE: 32, ENOTSUP: 95, EADDRINUSE: 98, ECONNABORTED: 103, ECONNRESET: 104, ENOBUFS: 105, EPROTO: 71, ETIMEDOUT: 110, ECONNREFUSED: 111, EINPROGRESS: 115, ELOOP: 40, ENAMETOOLONG: 36, ENOTEMPTY: 39, ENOSYS: 38, ENOTSOCK: 88, EMSGSIZE: 90, EPROTOTYPE: 91, ENOPROTOOPT: 92, EPROTONOSUPPORT: 93, EAFNOSUPPORT: 97, EADDRNOTAVAIL: 99, ENETUNREACH: 101, EISCONN: 106, ENOTCONN: 107, EHOSTUNREACH: 113, EALREADY: 114, EFBIG: 27, EROFS: 30, ERANGE: 34, ENOTTY: 25 };
+export const errnoAt = (i) => at(Object.values(ERRNOS), i);
+export const errnoText = (text) => text.linux ?? text.text;
+const IO_KINDS = { ENOENT: "NotFound", EPERM: "Denied", EACCES: "Denied", EEXIST: "Exists", ENOTDIR: "NotDir", EISDIR: "IsDir", ENOTEMPTY: "NotEmpty", EINVAL: "Invalid", ERR_INVALID_ARG_VALUE: "Invalid", ETIMEDOUT: "TimedOut", EPIPE: "BrokenPipe", EAGAIN: "WouldBlock" };
+const errno = (error) => ERRNOS[error.code] ?? 5;
+const ioError = (kind, path) => fail("std.sys.IoError", { kind, path });
+const ioFailure = (error, path) => (typeof error?.code === "string" ? ioError(IO_KINDS[error.code] ?? { $$: "Other", code: errno(error) }, path) : error);
+const io = (path, f) => {
+  const fs = nodeFs();
+  if (!fs) throw ioFailure({ code: "ENOSYS" }, path);
+  for (;;) try { return f(fs); } catch (error) { if (error?.code !== "EINTR") throw ioFailure(error, path); }
+};
+const lacks = (code, path) => { throw ioFailure({ code }, path); };
+const ownBytes = (data) => { const list = Array.from(data); return { data: list, len: list.length }; };
+const addBytes = (into, from, count) => {
+  const data = own(into, "data");
+  for (let i = 0; i < count; i++) data[into.len + i] = from[i];
+  into.len += count;
+  return count;
+};
+const nsOf = (ns) => ({ ns: fit(ns) });
+const kindOf = (s) => (s.isFile() ? "File" : s.isDirectory() ? "Dir" : s.isSymbolicLink() ? "Symlink" : "Other");
+const statOf = (s) => ({ kind: kindOf(s), len: fit(s.size), modified: nsOf(s.mtimeNs), inode: fit(s.ino), inodeHi: 0, mode: Number(s.mode) & 65535, dev: fit(s.dev), changed: nsOf(s.ctimeNs) });
+const big = { bigint: true };
+const isThere = (fs, path) => { try { fs.lstatSync(path); return true; } catch (error) { if (error.code === "ENOENT" || error.code === "ENOTDIR") return false; throw error; } };
+const writeAll = (fs, fd, bytes) => { const all = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes); for (let done = 0; done < all.length;) done += fs.writeSync(fd, all, done); };
+const siblingOf = (path) => { const end = path.lastIndexOf("/") + 1; return `$${path.slice(0, end)}.$${path.slice(end)}.$${globalThis.process.pid}.$${Math.random().toString(36).slice(2)}.tmp`; };
+const syncDir = (fs, dir) => { const fd = fs.openSync(dir === "" ? "." : dir, "r"); try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); } };
+/** Fills a file beside `path`, then puts it in the place of `path`, or only there when nothing is. */
+const replaceFile = (fs, path, mode, fill, only) => {
+  const beside = siblingOf(path);
+  const fd = fs.openSync(beside, "wx", mode ?? 0o600);
+  try {
+    try { if (mode !== undefined) fs.fchmodSync(fd, mode); fill(fd); } finally { fs.closeSync(fd); }
+    if (only) { fs.linkSync(beside, path); fs.unlinkSync(beside); } else fs.renameSync(beside, path);
+  } catch (error) { try { fs.unlinkSync(beside); } catch {} throw error; }
+};
+const saveFile = (fs, path, bytes) => {
+  const old = isThere(fs, path) ? fs.lstatSync(path) : undefined;
+  replaceFile(fs, path, old?.isFile() ? old.mode & 0o777 : undefined, (fd) => { writeAll(fs, fd, bytes); fs.fsyncSync(fd); });
+  syncDir(fs, path.slice(0, path.lastIndexOf("/") + 1));
+};
+const removeOne = (fs, path) => { if (fs.lstatSync(path).isDirectory()) fs.rmdirSync(path); else fs.unlinkSync(path); };
+const listDir = (dir) => io(dir, (fs) => {
+  const [entries, invalid] = [[], []];
+  // Bun has no kinds beside names in bytes, so ask for the kinds by themselves.
+  const kinds = new Map(fs.readdirSync(dir, { withFileTypes: true }).map((e) => [e.name, kindOf(e)]));
+  for (const name of fs.readdirSync(dir, { encoding: "buffer" })) {
+    if (badUtf8(name) >= 0) invalid.push(Array.from(name)); else entries.push({ name: decoded(name), kind: kinds.get(decoded(name)) ?? "Other", hidden: false });
+  }
+  entries.sort((a, b) => (compareText(a.name, b.name) === "Less" ? -1 : 1));
+  return { entries, invalid };
+});
+/** The path without links, `.` and `..`. What does not exist yet stays as it is written. */
+const resolvePath = (path) => io(path, (fs) => {
+  if (path === "") throw { code: "ENOENT" };
+  if (path.includes("\\0")) throw { code: "EINVAL" };
+  const whole = path.startsWith("/") ? path : `$${globalThis.process.cwd()}/$${path}`;
+  let left = whole.split("/").reverse();
+  let done = [];
+  let links = 0;
+  let mustBeDir = /\\/\\.?$$/.test(path);
+  while (left.length > 0) {
+    const part = left.pop();
+    if (part === "" || part === ".") continue;
+    if (part === "..") { done.pop(); continue; }
+    const here = `/$${[...done, part].join("/")}`;
+    const more = left.filter((x) => x !== "" && x !== ".");
+    let link;
+    try { link = fs.readlinkSync(here); } catch (error) {
+      if (error.code === "ENOENT") { if (more.at(-1) === "..") throw error; }
+      else if (error.code !== "EINVAL") throw error;
+      else if ((more.at(-1) === ".." || (mustBeDir && more.length === 0)) && !fs.lstatSync(here).isDirectory()) throw { code: "ENOTDIR" };
+    }
+    if (link === undefined) { done.push(part); continue; }
+    if (++links > 40) throw { code: "ELOOP" };
+    if (more.length === 0 && /\\/\\.?$$/.test(link)) mustBeDir = true;
+    if (link.startsWith("/")) done = [];
+    left = [...left, ...link.split("/").reverse()];
+  }
+  return `/$${done.join("/")}`;
+});
+const OPEN_FLAGS = {
+  Read: ["RDONLY"], ReadNonBlock: ["RDONLY", "NONBLOCK"], ReadNonBlockNoFollow: ["RDONLY", "NONBLOCK", "NOFOLLOW"], WriteOnly: ["WRONLY"], WriteOnlyNoFollow: ["WRONLY", "NOFOLLOW"],
+  ReadWrite: ["RDWR"], ReadWriteCreate: ["RDWR", "CREAT"], ReadWriteCreateNoFollow: ["RDWR", "CREAT", "NOFOLLOW"], ReadCreate: ["RDONLY", "CREAT"], Truncate: ["WRONLY", "CREAT", "TRUNC"],
+  Append: ["WRONLY", "CREAT", "APPEND"], CreateNew: ["WRONLY", "CREAT", "EXCL"], ReadWriteNoFollow: ["RDWR", "NOFOLLOW"], ReadWriteCreateNew: ["RDWR", "CREAT", "EXCL"], ReadWriteCreateTrunc: ["RDWR", "CREAT", "TRUNC"],
+};
+const openFile = (fs, path, how, mode) => ({ raw: fs.openSync(path, OPEN_FLAGS[how].reduce((all_, x) => all_ | (fs.constants[`O_$${x}`] ?? 0), 0), mode) });
+const readOnce = (fd, into, most) => io("", (fs) => { const chunk = new Uint8Array(Math.min(Number(most), 65536)); return addBytes(into, chunk, fs.readSync(fd.raw, chunk)); });
+const seconds = (time, now) => (time === "Omit" ? now : time === "Now" ? Date.now() / 1000 : Number(time.value.ns) / 1e9);
+const setTimes = (path, stat, set, atime, mtime) => io(path, (fs) => { const old = stat(fs); set(fs, seconds(atime, old.atimeMs / 1000), seconds(mtime, old.mtimeMs / 1000)); });
+const mostBytes = 2n ** 63n - 1n;
+const osPath = (path) => Uint8Array.from(path.raw.data.slice(0, path.raw.len));
+const nodePath = (path) => globalThis.Buffer.from(osPath(path));
+const shownPath = (path) => decoded(osPath(path));
+/** `std.sys.SystemFs`, with the calls of Node that wait for the disk. */
+export const files = {
+  read: (path) => io(path, (fs) => Array.from(fs.readFileSync(path))),
+  readInto: (path, into) => { const all_ = io(path, (fs) => fs.readFileSync(path)); addBytes(into, all_, all_.length); },
+  readText: (path) => fromUtf8(io(path, (fs) => fs.readFileSync(path))),
+  write: (path, bytes) => { io(path, (fs) => saveFile(fs, path, bytes)); },
+  list: (dir) => listDir(dir).entries,
+  listLossless: listDir,
+  stat: (path) => io(path, (fs) => statOf(fs.lstatSync(path, big))),
+  statFd: (fd) => io("", (fs) => statOf(fs.fstatSync(fd.raw, big))),
+  remove: (path) => { io(path, (fs) => removeOne(fs, path)); },
+  rename: (from, to) => { io(from, (fs) => fs.renameSync(from, to)); },
+  createDirMode: (path, mode) => { io(path, (fs) => fs.mkdirSync(path, { mode })); },
+  readLink: (path) => io(path, (fs) => fs.readlinkSync(path)),
+  resolve: resolvePath,
+  exists: (path) => io(path, (fs) => isThere(fs, path)),
+  makeDirAll: (path) => {
+    io(path, (fs) => { try { fs.mkdirSync(path, { recursive: true }); } catch (error) { throw error.code === "ENOTDIR" ? { code: "EEXIST" } : error; } });
+  },
+  removeTree: (path) => { io(path, (fs) => fs.rmSync(path, { recursive: true, force: true })); },
+  open: (path, how) => io(path, (fs) => openFile(fs, path, how, 0o644)),
+  readSome: (fd, into) => readOnce(fd, into, 65536),
+  writeAll: (fd, bytes) => { io("", (fs) => writeAll(fs, fd.raw, bytes)); },
+  sync: (fd) => { io("", (fs) => fs.fsyncSync(fd.raw)); },
+  lock: () => lacks("ENOSYS", ""),
+  size: (fd) => io("", (fs) => fit(fs.fstatSync(fd.raw, big).size)),
+  readAt: (fd, from, len, into) => {
+    if (BigInt(from) + BigInt(len) > mostBytes) lacks("EINVAL", "");
+    return io("", (fs) => {
+      const [chunk, all_] = [new Uint8Array(65536), []];
+      while (all_.length < len) {
+        const n = fs.readSync(fd.raw, chunk, 0, Math.min(65536, Number(len) - all_.length), BigInt(from) + BigInt(all_.length));
+        if (n === 0) break;
+        for (let i = 0; i < n; i++) all_.push(chunk[i]);
+      }
+      return addBytes(into, all_, all_.length);
+    });
+  },
+  writeAt: (fd, from, bytes) => {
+    if (BigInt(from) + BigInt(bytes.length) > mostBytes) lacks("EINVAL", "");
+    return io("", (fs) => { const all_ = Uint8Array.from(bytes); for (let done = 0; done < all_.length;) done += fs.writeSync(fd.raw, all_, done, all_.length - done, Number(from) + done); return all_.length; });
+  },
+  truncate: (fd, len) => { if (len > mostBytes) lacks("EINVAL", ""); io("", (fs) => fs.ftruncateSync(fd.raw, Number(len))); },
+  tempSeed: () => [globalThis.process?.pid ?? 0, Math.floor(Math.random() * 2 ** 53)],
+  copyFileWith: (from, to, { overwrite, mode }) => io(from, (fs) => {
+    const regular = (s, path) => { if (!s.isFile()) throw ioError(s.isDirectory() ? "IsDir" : "Invalid", path); return s; };
+    const source = regular(fs.lstatSync(from, big), from);
+    return io(to, () => {
+      if (isThere(fs, to)) {
+        if (overwrite === "FailIfExists") throw { code: "EEXIST" };
+        const old = regular(fs.lstatSync(to, big), to);
+        if (old.ino === source.ino && old.dev === source.dev) throw { code: "EINVAL" };
+      }
+      const bytes = fs.readFileSync(from);
+      replaceFile(fs, to, mode === "Preserve" ? Number(source.mode) & 0o777 : 0o644 & ~globalThis.process.umask(), (fd) => writeAll(fs, fd, bytes), overwrite === "FailIfExists");
+      return bytes.length;
+    });
+  }),
+  nativeFd: () => undefined,
+  allowNativeChildMutations: () => false,
+  nativeWatchToken: () => undefined,
+  close: (fd) => { io("", (fs) => fs.closeSync(fd.raw)); },
+  openModeOs: (path, how, mode) => io(shownPath(path), (fs) => openFile(fs, nodePath(path), how, mode)),
+  readIntoOs: (path, into) => { const all_ = io(shownPath(path), (fs) => fs.readFileSync(nodePath(path))); addBytes(into, all_, all_.length); },
+  writeOs: (path, bytes) => files.write(utf8Path(path), bytes),
+  statOs: (path) => io(shownPath(path), (fs) => statOf(fs.lstatSync(nodePath(path), big))),
+  statFollowOs: (path) => io(shownPath(path), (fs) => statOf(fs.statSync(nodePath(path), big))),
+  existsOs: (path) => io(shownPath(path), (fs) => isThere(fs, nodePath(path))),
+  removeOs: (path) => { io(shownPath(path), (fs) => removeOne(fs, nodePath(path))); },
+  renameOs: (from, to) => { io(shownPath(from), (fs) => fs.renameSync(nodePath(from), nodePath(to))); },
+  linkOs: (from, to) => { io(shownPath(to), (fs) => fs.linkSync(nodePath(from), nodePath(to))); },
+  symlink: (to, link) => { io(link, (fs) => fs.symlinkSync(to, link)); },
+  createDirModeOs: (path, mode) => { io(shownPath(path), (fs) => fs.mkdirSync(nodePath(path), { mode })); },
+  syncDirOs: (dir) => { io(shownPath(dir), (fs) => syncDir(fs, dir.raw.len === 0 ? "" : nodePath(dir))); },
+  mmapRoOs: (path) => lacks("ENOSYS", shownPath(path)),
+  mmapRoFd: () => lacks("ENOSYS", ""),
+  mmapShmRoFd: () => lacks("ENOSYS", ""),
+  readSomeMax: (fd, into, most) => (most === 0 ? 0 : readOnce(fd, into, most)),
+  exchange: (from) => lacks("ENOTSUP", from),
+  setTimes: (path, atime, mtime) => setTimes(path, (fs) => fs.statSync(path), (fs, a, m) => fs.utimesSync(path, a, m), atime, mtime),
+  setTimesNofollow: (path, atime, mtime) => setTimes(path, (fs) => fs.lstatSync(path), (fs, a, m) => fs.lutimesSync(path, a, m), atime, mtime),
+  setTimesFd: (fd, atime, mtime) => setTimes("", (fs) => fs.fstatSync(fd.raw), (fs, a, m) => fs.futimesSync(fd.raw, a, m), atime, mtime),
+};
+const utf8Path = (path) => { const bytes = osPath(path); return badUtf8(bytes) >= 0 ? lacks("EINVAL", decoded(bytes)) : decoded(bytes); };
+
+const variable = (name) => (name === "" || /[=\\0]/.test(name) ? undefined : globalThis.process?.env?.[name]);
+const textBytes = (text) => (text === undefined ? undefined : ownBytes(encoded(text)));
+const argument = (i) => globalThis.process?.argv?.[Number(i) + 2];
+/** `std.sys.SystemEnv`. The arguments are those after the script. */
+export const environment = {
+  var: variable,
+  varBytes: (name) => textBytes(variable(name)),
+  varsBytes: () => Object.entries(globalThis.process?.env ?? {}).filter(([key]) => key !== "").map(([key, value]) => ({ key: textBytes(key), value: textBytes(value) })),
+  arg: argument,
+  arg0Bytes: () => textBytes(globalThis.process?.argv?.[1]),
+  argBytes: (i) => textBytes(argument(i)),
+  hostname: () => nodeModule("os")?.hostname() ?? lacks("ENOSYS", ""),
+};
+
+/** `std.sys.Clock.Live`. */
+export const clock = {
+  now: () => { const ns = globalThis.process?.hrtime?.bigint?.(); return ns === undefined ? Math.floor(performance.now() * 1e6) : fit(ns); },
+  wall: () => nsOf(globalThis.Temporal?.Now.instant().epochNanoseconds ?? BigInt(Date.now()) * 1000000n),
+  zoneOffset: ({ ns }) => new Date(Math.floor(Number(ns) / 1e6)).getTimezoneOffset() * -60 + 0,
+  sleep: ({ ns }) => {
+    if (ns <= 0) return;
+    try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(ns) / 1e6); } catch { throw trapped("`std.sys.Clock.sleep` stops everything, which a page does not allow; use `std.tasks.sleep`"); }
+  },
+};
+
+const runChild = (cmd) => {
+  const { program, stdout, stderr } = cmd;
+  if (program === "") lacks("ENOENT", "");
+  if (stdout === "MergeStdout") lacks("EINVAL", program);
+  const env = cmd.env === undefined ? undefined : {};
+  for (const one of cmd.env ?? []) { const at_ = one.indexOf("="); if (at_ < 1 || one.includes("\\0")) lacks("EINVAL", program); env[one.slice(0, at_)] = one.slice(at_ + 1); }
+  return io(program, (fs) => {
+    const os = nodeModule("os");
+    const open = [];
+    // One file takes both streams in the order they were written.
+    const both = stderr === "MergeStdout" && stdout === "Capture" ? fs.mkdtempSync(`$${os.tmpdir()}/blood-`) : undefined;
+    const stream = (s) => {
+      if (typeof s === "string") return { Capture: "pipe", Null: "ignore", Inherit: "inherit" }[s];
+      const known = open.find((x) => x.path === s.path && x.append === s.append);
+      if (known) return known.fd;
+      try { open.push({ path: s.path, append: s.append, fd: fs.openSync(s.path, s.append ? "a" : "w", 0o644) }); } catch (error) { throw ioFailure(error, s.path); }
+      return open.at(-1).fd;
+    };
+    try {
+      const out_ = stream(both ? { path: `$${both}/out`, append: true } : stdout);
+      const err_ = stderr === "MergeStdout" ? (out_ === "inherit" ? 1 : out_) : stream(stderr);
+      const started = performance.now();
+      const done = nodeModule("child_process").spawnSync(program, cmd.args, { cwd: cmd.cwd === "" ? undefined : cmd.cwd, env, stdio: ["ignore", out_, err_], timeout: Math.ceil(Number(cmd.timeoutNs) / 1e6) || undefined, killSignal: "SIGKILL", maxBuffer: 2 ** 27 });
+      if (done.error) throw done.error.code === "ENOBUFS" ? ioError({ $$: "Other", code: 27 }, program) : done.error;
+      return {
+        status: done.signal ? { $$: "Signal", number: os.constants.signals[done.signal] } : { $$: "Code", code: done.status & 255 },
+        stdout: both ? decoded(fs.readFileSync(`$${both}/out`)) : decoded(done.stdout ?? []),
+        stderr: decoded(done.stderr ?? []),
+        timedOut: false,
+        elapsedMs: Math.floor(performance.now() - started),
+      };
+    } finally {
+      for (const x of open) fs.closeSync(x.fd);
+      if (both) fs.rmSync(both, { recursive: true });
+    }
+  });
+};
+/** `std.sys.SystemProcess`. A child holds the program up until it ends. */
+export const processes = {
+  runStatus: runChild,
+  selfPath: () => globalThis.process?.argv?.[1] ?? lacks("ENOSYS", ""),
+  pid: () => globalThis.process?.pid ?? 0,
+  kill: (pid, sig) => {
+    try {
+      if (pid === 0 || pid > 2147483647) throw { code: "EINVAL" };
+      if (!globalThis.process?.kill) throw { code: "ENOSYS" };
+      globalThis.process.kill(Number(pid), sig);
+    } catch (error) { throw fail("std.os.Errno", { code: errno(error) }); }
+  },
+  ignoreSigpipe: () => {},
+  exit: (code) => { if (!globalThis.process?.exit) throw trapped("a page can't end the process it is in"); globalThis.process.exit(code); },
+  nativeSpawnToken: () => undefined,
+};
+/** `std.sys.Random.Live`. */
+export const random = {
+  bytes: (n) => { const all_ = []; while (all_.length < n) all_.push(...crypto.getRandomValues(new Uint8Array(Math.min(Number(n) - all_.length, 4096)))); return all_; },
+};
+
+// Standard streams.
+const STREAMS = ["<stdin>", "<stdout>", "<stderr>"];
+const writeTo = (fd, bytes) => {
+  if (bytes.length === 0) return 0;
+  const fs = nodeFs();
+  // A page has no streams, and its console ends each line itself.
+  if (!fs) { console[fd === 1 ? "log" : "error"](decoded(bytes).replace(/\\n$$/, "")); return bytes.length; }
+  const all = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+  let done = 0;
+  while (done < all.length) {
+    try { done += fs.writeSync(fd, all, done); } catch (error) { if (error.code !== "EAGAIN") throw ioFailure(error, STREAMS[fd]); }
+  }
+  return done;
+};
+const readTo = (into, most) => {
+  const fs = nodeFs();
+  if (!fs || most === 0) return 0;
+  const chunk = new Uint8Array(Math.min(Number(most), 65536));
+  for (;;) {
+    try {
+      const n = fs.readSync(0, chunk);
+      const data = own(into, "data");
+      for (let i = 0; i < n; i++) data[into.len + i] = chunk[i];
+      into.len += n;
+      return n;
+    } catch (error) {
+      if (error.code === "EOF") return 0;
+      if (error.code !== "EAGAIN") throw ioFailure(error, STREAMS[0]);
+    }
+  }
+};
+/** `std.sys.SystemStdio`: the streams of Node and Bun, or the console of a page. */
+export const stdio = {
+  readIn: (into) => readTo(into, 65536),
+  readInMax: readTo,
+  writeOut: (bytes) => { writeTo(1, bytes); },
+  writeOutProgress: (bytes, written) => { written.v = writeTo(1, bytes); },
+  writeErrBytes: (bytes) => { writeTo(2, bytes); },
+  writeErrBytesNoSigpipe: (bytes) => { writeTo(2, bytes); },
+  eprintln: (s) => { try { writeTo(2, encoded(`$${s}\\n`)); } catch {} },
+  isTty: (fd) => Boolean(nodeFs() && nodeModule("tty").isatty(fd)),
+};
+"""

@@ -1,0 +1,656 @@
+/// Waiting. The checker writes `all`, `race`, `with_timeout`, `scope` and `fork` out as calls to
+/// `std.tasks.Tasks` around atomics that threads need. JavaScript has one thread and promises, so
+/// this pass finds each of them again (`compiler/check/conc.blood` is what it undoes) and leaves
+/// one op in its place, which `lower` prints as one call to the runtime.
+namespace blood.js;
+
+pub const TASKS: str = "std.tasks.Tasks"
+
+@derive(Copy)
+pub enum GroupKind { All, Race, RaceOk, Timeout, Scope, Fork }
+
+/// One of them, kept under the index of the op that stands for all of it.
+pub struct Group {
+    kind: GroupKind
+    /// Each arm's function, already without its bookkeeping.
+    arms: Vec<blood.cfg.CfgClosure> = []
+    /// Where the value goes; `None` for a `Scope`, which is a value of its own.
+    result: Option<blood.cfg.TempId> = .None
+    /// The local of the `scope` written around it, whose signal stops it.
+    around: Option<u64> = .None
+    /// The nanoseconds of a `Timeout`.
+    limit: Option<blood.cfg.Arg> = .None
+}
+
+/// The operation of `Tasks` an op calls, `fork`.
+pub fn tasks_op(m: Member, op: blood.cfg.Op) -> Option<view str> from { m } {
+    let .Call { callee: .Op { slot, op: at }, .. } = op else { return .None }
+    let .Some(row) = m.env.slot.get_cloned(slot.to_u64()) else { return .None }
+    if (row_label(m, .Some(row)) ?? "") != TASKS { return .None }
+    if m.env.sig_view(row.to_u64()).node is .Service { ops, .. } { .Some(ops[at.to_u64()].name) } else { .None }
+}
+
+/// Where an op is: its block, its place in it, its index.
+@derive(Copy)
+priv struct At { block: u64, k: u64, op: u64 }
+
+priv fn op_at(g: blood.cfg.Cfg, a: At) -> blood.cfg.Op { g.ops.rows[a.op].clone() }
+/// The first op `want` picks, block by block.
+priv fn seek(g: blood.cfg.Cfg, blocks: Vec<u64>, want: |blood.cfg.Op| -> bool) -> Option<At> {
+    for b in blocks {
+        let ops = g.blocks.rows[b].ops.clone()
+        for k in 0..ops.len() {
+            let i = blood.Ordinal.index(ops[k])
+            if want(g.ops.rows[i]) { return .Some(At { block: b, k, op: i }) }
+        }
+    }
+    .None
+}
+/// The blocks control reaches from `from`, nearest first.
+priv fn nearest(g: blood.cfg.Cfg, from: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let work = from.clone()
+    let i: u64 = 0
+    while i < work.len() {
+        let b = work[i]
+        i += 1
+        if out.contains(b) { continue }
+        out.push(b)
+        for to in blood.cfg.term_targets(g.blocks.rows[b].term) { work.push(blood.Ordinal.index(to)) }
+    }
+    out
+}
+priv fn all_blocks(g: blood.cfg.Cfg) -> Vec<u64> { [b for b in 0..g.blocks.rows.len()] }
+priv fn after(g: blood.cfg.Cfg, b: u64) -> Vec<u64> { nearest(g, [blood.Ordinal.index(to) for to in blood.cfg.term_targets(g.blocks.rows[b].term)]) }
+
+/// The local a place is all of.
+priv fn whole_local(g: blood.cfg.Cfg, p: blood.cfg.PlaceId) -> Option<u64> {
+    let place = g.places.rows[blood.Ordinal.index(p)]
+    if place.steps.len() > 0 { return .None }
+    if place.root is .Local { local } { .Some(blood.Ordinal.index(local)) } else { .None }
+}
+priv fn site_local(g: blood.cfg.Cfg, u: blood.cfg.UseId) -> Option<u64> { whole_local(g, g.uses.rows[blood.Ordinal.index(u)].place) }
+priv fn made_by(g: blood.cfg.Cfg, t: blood.cfg.TempId) -> Option<At> {
+    seek(g, all_blocks(g)) { op => match op {
+        .Read { dst, .. } | .Make { dst, .. } | .Call { dst, .. } | .Intrinsic { dst, .. } | .Pure { dst, .. } | .Closure { dst, .. } => dst == t
+        _ => false
+    } }
+}
+priv fn filled(g: blood.cfg.Cfg, blocks: Vec<u64>, local: u64) -> Option<At> {
+    seek(g, blocks) { op => op is .Fill { dst, .. } && whole_local(g, dst) is .Some(l) && l == local }
+}
+priv fn set_ops(mut g: blood.cfg.Cfg, b: u64, move ops: Vec<blood.cfg.OpId>) {
+    let rows = blood.Column.take_rows(mut g.blocks)
+    rows[b].ops = ops
+    g.blocks = blood.Column.from_rows(move rows)
+}
+priv fn set_term(mut g: blood.cfg.Cfg, b: u64, move term: blood.cfg.Term) {
+    let rows = blood.Column.take_rows(mut g.blocks)
+    rows[b].term = term
+    g.blocks = blood.Column.from_rows(move rows)
+}
+/// Ends a block before op `k`.
+priv fn stop_at(mut g: blood.cfg.Cfg, at: At, term: blood.cfg.Term) {
+    let ops = g.blocks.rows[at.block].ops.clone()
+    ops.truncate(at.k)
+    set_ops(mut g, at.block, ops)
+    set_term(mut g, at.block, term.clone())
+}
+/// Drops the ops of a block before `k`, and the one there.
+priv fn start_after(mut g: blood.cfg.Cfg, at: At) {
+    let ops = g.blocks.rows[at.block].ops.clone()
+    set_ops(mut g, at.block, [ops[k] for k in at.k + 1..ops.len()])
+}
+/// The function a `fork` runs.
+priv fn job_of(g: blood.cfg.Cfg, op: blood.cfg.Op) -> Option<blood.ClosureId> {
+    let .Call { args, .. } = op else { return .None }
+    let blood.cfg.Arg.Temp { temp } = args[1] else { return .None }
+    let .Some(job) = made_by(g, temp) else { return .None }
+    if op_at(g, job) is .Closure { closure, .. } { .Some(closure) } else { .None }
+}
+priv fn strange() -> Refused { Refused { text: "uses tasks in a way JavaScript output does not know" } }
+
+/// Rewrites a graph whose tasks are all found, and says which op stands for each. The marks around
+/// cleanups stay, for `find_ways`.
+pub fn find_groups(m: Member, mut g: blood.cfg.Cfg, closures: Vec<blood.cfg.CfgClosure>) -> Map<u64, Group> fails { Refused } {
+    let out = Map.new<u64, Group>()
+    // A body that inherits its cancellation starts by reading it.
+    let entry = blood.Ordinal.index(g.entry)
+    if seek(g, [entry], { op => tasks_op(m, op) is .Some(name) && name == "scope_context" }) is .Some(at) && op_at(g, at) is .Call { args, .. } && args[0] is .Temp { temp } && made_by(g, temp) is .Some(some) && op_at(g, some) is .Make { shape: .Enum { variant: 1 }, .. } {
+        // A scope opened first has set that itself.
+        let opens = seek(g, [entry]) { op => tasks_op(m, op) is .Some(name) && name == "scope_enter" }
+        if !(opens is .Some(x) && x.k < at.k) { start_after(mut g, at) }
+    }
+    for b in 0..g.blocks.rows.len() {
+        let k: u64 = 0
+        while k < g.blocks.rows[b].ops.len() {
+            let i = blood.Ordinal.index(g.blocks.rows[b].ops[k])
+            if tasks_op(m, g.ops.rows[i]) is .Some(name) && name == "scope_enter" && !out.contains(i) {
+                let made = enter(m, mut g, closures, At { block: b, k, op: i })?
+                out.insert(i, made)
+                // The block may have been cut around the op.
+                k = for j in 0..g.blocks.rows[b].ops.len() { if blood.Ordinal.index(g.blocks.rows[b].ops[j]) == i { break j } } else { k }
+            }
+            k += 1
+        }
+    }
+    for b in 0..g.blocks.rows.len() {
+        if fork(m, mut g, closures, b)? is .Some((i, made)) { out.insert(i, made) }
+    }
+    // What is left only hands the cancellation of one scope to the next.
+    for b in 0..g.blocks.rows.len() {
+        set_ops(mut g, b, [id for id in g.blocks.rows[b].ops if !hands_on(m, g.ops.rows[blood.Ordinal.index(id)])])
+    }
+    out
+}
+priv fn hands_on(m: Member, op: blood.cfg.Op) -> bool {
+    tasks_op(m, op) is .Some(name) && name == "scope_context"
+}
+
+/// What the scope entered at `at` is, with the ops around it cut away.
+priv fn enter(m: Member, mut g: blood.cfg.Cfg, closures: Vec<blood.cfg.CfgClosure>, at: At) -> Group fails { Refused } {
+    let .Call { dst: held, args, .. } = op_at(g, at) else { fail strange() }
+    let .Some(kept) = seek(g, [at.block], { op => op is .Fill { src, .. } && src == held }) else { fail strange() }
+    let .Fill { dst, .. } = op_at(g, kept) else { fail strange() }
+    let frame = whole_local(g, dst) ?? fail strange()
+    // The tasks forked in this scope, and whether the checker joins them itself.
+    let jobs: Vec<blood.ClosureId> = []
+    let joined = false
+    let forks: Vec<At> = []
+    let reach = nearest(g, [at.block])
+    for b in reach {
+        for k in 0..g.blocks.rows[b].ops.len() {
+            let i = blood.Ordinal.index(g.blocks.rows[b].ops[k])
+            if tasks_op(m, g.ops.rows[i]) is .Some(name) && name == "fork" && g.ops.rows[i] is .Call { args: given, .. } && given[0] is .Site { site } && site_local(g, site) is .Some(l) && l == frame { forks.push(At { block: b, k, op: i }) }
+        }
+    }
+    for f in forks {
+        let .Call { dst: task, .. } = op_at(g, f) else { fail strange() }
+        jobs.push(job_of(g, op_at(g, f)) ?? fail strange())
+        let .Some(put) = seek(g, [f.block], { op => op is .Fill { src, .. } && src == task }) else { fail strange() }
+        let .Fill { dst: raw, .. } = op_at(g, put) else { fail strange() }
+        let local = whole_local(g, raw) ?? fail strange()
+        for b in reach {
+            for id in g.blocks.rows[b].ops {
+                if tasks_op(m, g.ops.rows[blood.Ordinal.index(id)]) is .Some(name) && name == "join_raw" && g.ops.rows[blood.Ordinal.index(id)] is .Call { args: taken, .. } && taken[0] is .Temp { temp: t } && made_by(g, t) is .Some(read) && op_at(g, read) is .Read { site, .. } && site_local(g, site) is .Some(l) && l == local { joined = true }
+            }
+        }
+    }
+    // The parent's token and the limit are made right before.
+    let first = at.k
+    let wanted: Vec<blood.cfg.TempId> = []
+    for a in args { if a is .Temp { temp } { wanted.push(temp) } }
+    while wanted.len() > 0 {
+        let t = wanted.try_pop() ?? break
+        let .Some(maker) = made_by(g, t) else { fail strange() }
+        if maker.block != at.block { continue }
+        first = std.num.min(first, maker.k)
+        match op_at(g, maker) {
+            .Call { args: more, .. } => for a in more { if a is .Temp { temp } { wanted.push(temp) } }
+            .Make { parts, .. } => wanted.append_move(parts.clone())
+            _ => ()
+        }
+    }
+    let around: Option<u64> = if args[0] is .Temp { temp } && made_by(g, temp) is .Some(token) && tasks_op(m, op_at(g, token)) is .Some(name) && name == "token" && op_at(g, token) is .Call { args: of, .. } && of[0] is .Site { site } { site_local(g, site) } else { .None }
+    if !joined { return Group { kind: .Scope, around } }
+    let made = multi(m, mut g, closures, jobs, At { block: at.block, k: first, op: at.op })?
+    made.around = around
+    made
+}
+
+/// `all`, `race`, `race_ok` or `with_timeout`, whose inside starts at `at`.
+priv fn multi(m: Member, mut g: blood.cfg.Cfg, closures: Vec<blood.cfg.CfgClosure>, jobs: Vec<blood.ClosureId>, at: At) -> Group fails { Refused } {
+    let inside = after(g, at.block)
+    inside.push(at.block)
+    let bodies = [closures[blood.Ordinal.index(j)].clone() for j in jobs]
+    let races = has_intrinsic(bodies[0].body, "atomic_compare_exchange_at")
+    let limit: Option<blood.cfg.Arg> = .None
+    if bodies.len() == 2 {
+        let timer = bodies[1].body.clone()
+        let waits = seek(timer, all_blocks(timer), { op => op is .Call { callee, .. } && callee_name(m, callee) == "std.tasks.CancelToken.wait_timeout" })
+        if waits is .Some(w) && op_at(timer, w) is .Call { args, .. } && args[1] is .Temp { temp } && made_by(timer, temp) is .Some(read) && op_at(timer, read) is .Read { site, .. } && site_local(timer, site) is .Some(ns) {
+            // The checker already converted the length; its source is `Duration.ns` itself.
+            let .Some(put) = filled(g, all_blocks(g), ns) else { fail strange() }
+            let .Fill { src, .. } = op_at(g, put) else { fail strange() }
+            let .Some(cast) = made_by(g, src) else { fail strange() }
+            let .Intrinsic { args: from, .. } = op_at(g, cast) else { fail strange() }
+            limit = .Some(from[0])
+            bodies.truncate(1)
+        }
+    }
+
+    // Each arm's outcome goes to options made empty before the forks. The one for its value is
+    // always there after the joins, so a missing one is unreachable.
+    let empty: Vec<u64> = []
+    for c in bodies { for i in 0..c.captures.len() {
+        let l = blood.Ordinal.index(c.captures[i])
+        if c.capture_modes[i] is .Mut && !empty.contains(l) && filled(g, inside, l) is .Some(put) && op_at(g, put) is .Fill { src, .. } && made_by(g, src) is .Some(none) && op_at(g, none) is .Make { shape: .Enum { variant: 0 }, .. } { empty.push(l) }
+    } }
+    let values: Vec<u64> = []
+    // The checker makes the option of an arm's value before those of its errors.
+    if limit is .None { for c in bodies { let own = [blood.Ordinal.index(l) for l in c.captures if empty.contains(blood.Ordinal.index(l))]; if own.len() > 0 { let least = own[0]; for l in own { least = std.num.min(least, l) }; values.push(least) } } }
+    let catches: Vec<blood.cfg.Catch> = []
+    let last: Option<u64> = .None
+    let cuts: Vec<At> = []
+    for b in inside {
+        let .Switch { on, arms, .. } = g.blocks.rows[b].term.clone() else { continue }
+        let .Some(read) = made_by(g, on) else { continue }
+        let .Read { site, .. } = op_at(g, read) else { continue }
+        let .Some(l) = site_local(g, site) else { continue }
+        if !empty.contains(l) { continue }
+        let none = for a in arms { if a.tag == 0 { break Option.Some(blood.Ordinal.index(a.to)) } } else { Option<u64>.None }
+        let some = for a in arms { if a.tag == 1 { break Option.Some(blood.Ordinal.index(a.to)) } } else { Option<u64>.None }
+        let .Some(to) = some else { fail strange() }
+        let first = g.blocks.rows[to].ops.clone()
+        // An error that an `all` marked is looked at twice, and is a part of what the option holds.
+        let whole = first.len() > 0 && g.ops.rows[blood.Ordinal.index(first[0])] is .Bind { site: from, .. } && g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(from)].place)].steps.len() == 1
+        if whole && none is .Some(n) && g.blocks.rows[n].term is .Unreachable {
+            if limit is .Some && !values.contains(l) { values.push(l) }
+            if values.contains(l) { last = .Some(to); continue }
+        }
+        // The error an arm left: what follows the reading of it is where it is raised.
+        let row = g.blocks.rows[to].ops.clone()
+        if row.len() < 2 { continue }
+        let .Bind { local } = g.ops.rows[blood.Ordinal.index(row[0])] else { continue }
+        let .Read { dst } = g.ops.rows[blood.Ordinal.index(row[1])] else { continue }
+        let blood.TyNode.Named { slot, .. } = g.types.nodes[blood.Ordinal.index(g.locals.rows[blood.Ordinal.index(local)].ty)].clone() else { continue }
+        if (catches.any { c => c.def == slot }) { continue }
+        catches.push(blood.cfg.Catch { row: blood.Ordinal.of(catches.len() + 1), def: slot, to: blood.Ordinal.of(to), error: dst })
+        cuts.push(At { block: to, k: 1, op: 0 })
+    }
+    let kind: GroupKind = if limit.is_some() { .Timeout } else if !races { .All } else if errors_claim(bodies) { .Race } else { .RaceOk }
+    if kind is .Timeout {
+        let late = seek(g, inside, { op => op is .Make { dst, shape: .Struct, .. } && (type_name(m, g, g.temp_ty(dst)) ?? "") == "std.tasks.Timeout" })
+        let .Some(raised) = late else { fail strange() }
+        let .Make { dst, .. } = op_at(g, raised) else { fail strange() }
+        let blood.TyNode.Named { slot, .. } = g.types.nodes[blood.Ordinal.index(g.temp_ty(dst))].clone() else { fail strange() }
+        catches.push(blood.cfg.Catch { row: blood.Ordinal.of(catches.len() + 1), def: slot, to: blood.Ordinal.of(raised.block), error: dst })
+        cuts.push(raised)
+        // The runtime also asks whether any time is left.
+        for b in 0..g.blocks.rows.len() {
+            if g.blocks.rows[b].term is .Branch { yes, no, .. } && blood.Ordinal.index(no) == at.block && seek(g, [blood.Ordinal.index(yes)], { op => op is .Make { dst: d, .. } && (type_name(m, g, g.temp_ty(d)) ?? "") == "std.tasks.Timeout" }) is .Some { set_term(mut g, b, .Goto { to: no }) }
+        }
+    }
+    let .Some(end) = last else { fail Refused { text: "races tasks that never end" } }
+    // An `all` is its tuple, and the others are the value of whichever arm is read.
+    let (value, start) = if kind is .All {
+        let .Some(tuple) = seek(g, [end], { op => op is .Make { shape: .Tuple, .. } }) else { fail strange() }
+        let .Make { dst, .. } = op_at(g, tuple) else { fail strange() }
+        (dst, tuple)
+    } else {
+        let .Some(read) = seek(g, [end], { op => op is .Read }) else { fail strange() }
+        let .Read { dst, .. } = op_at(g, read) else { fail strange() }
+        (dst, read)
+    }
+    start_after(mut g, start)
+    for c in cuts { start_after(mut g, c) }
+    let ops = g.blocks.rows[at.block].ops.clone()
+    let kept = [ops[k] for k in 0..at.k]
+    kept.push(blood.Ordinal.of(at.op))
+    set_ops(mut g, at.block, kept)
+    let to: blood.cfg.BlockId = blood.Ordinal.of(end)
+    set_term(mut g, at.block, if catches.len() == 0 { .Goto { to } } else { .Fallible { ok: to, failures: catches } })
+    let arms: Vec<blood.cfg.CfgClosure> = []
+    for i in 0..bodies.len() { arms.push(arm(m, bodies[i], values, empty)?) }
+    Group { kind, arms, result: .Some(value), limit }
+}
+priv fn has_intrinsic(g: blood.cfg.Cfg, name: str) -> bool { seek(g, all_blocks(g), { op => op is .Intrinsic { row, .. } && blood.Name.name(row) == name }).is_some() }
+/// Whether an arm that fails can win, which tells `race` from `race_ok`.
+priv fn errors_claim(bodies: Vec<blood.cfg.CfgClosure>) -> bool {
+    let fails = false
+    for c in bodies {
+        let claims: u64 = 0
+        for op in c.body.ops.rows { if op is .Intrinsic { row, .. } && blood.Name.name(row) == "atomic_compare_exchange_at" { claims += 1 } }
+        let written: u64 = 0
+        for op in c.body.ops.rows { if op is .Fill { dst, src } && whole_local(c.body, dst) is .Some(l) && (c.captures.any { x => blood.Ordinal.index(x) == l }) { written += 1 } }
+        if written > 1 { fails = true }
+        if written > 1 && claims == written { return true }
+    }
+    !fails
+}
+
+/// An arm as a function that returns its value and fails with its error, instead of leaving
+/// either in an option.
+priv fn arm(m: Member, from: blood.cfg.CfgClosure, values: Vec<u64>, empty: Vec<u64>) -> blood.cfg.CfgClosure fails { Refused } {
+    let c = from.clone()
+    let g = c.body.clone()
+    for l in empty {
+        while filled(g, nearest(g, [blood.Ordinal.index(g.entry)]), l) is .Some(put) {
+            let .Fill { src, .. } = op_at(g, put) else { fail strange() }
+            let .Some(some) = made_by(g, src) else { fail strange() }
+            let .Make { parts, .. } = op_at(g, some) else { fail strange() }
+            if values.contains(l) { stop_at(mut g, some, .Return { value: parts[0] }); continue }
+            let error = parts[0]
+            let stop = some
+            // `all` pairs the error with whether it came before the others were stopped.
+            if made_by(g, error) is .Some(pair) && op_at(g, pair) is .Make { shape: .Tuple, parts: both, .. } && both.len() == 2 && made_by(g, both[1]) is .Some(moved) && op_at(g, moved) is .Read { site, .. } && site_local(g, site) is .Some(held) && filled(g, all_blocks(g), held) is .Some(own) && op_at(g, own) is .Fill { src: raised, .. } {
+                error = raised
+                stop = own
+            }
+            stop_at(mut g, stop, .Raise { row: blood.Ordinal.of(1), value: error, trace: .PassOn })
+        }
+    }
+    c.body = g
+    c
+}
+
+/// `fork { .. }` in block `b`, which starts by measuring the box its outcome would go to.
+priv fn fork(m: Member, mut g: blood.cfg.Cfg, closures: Vec<blood.cfg.CfgClosure>, b: u64) -> Option<(u64, Group)> fails { Refused } {
+    let .Branch = g.blocks.rows[b].term else { return .None }
+    let sized = seek(g, [b], { op => op is .Intrinsic { row, .. } && blood.Name.name(row) == "size_of" }) ?? return .None
+    let near = after(g, b)
+    let .Some(at) = seek(g, near, { op => tasks_op(m, op) is .Some(name) && name == "fork" }) else { return .None }
+    let .Call { args, .. } = op_at(g, at) else { fail strange() }
+    let closure = job_of(g, op_at(g, at)) ?? fail strange()
+    let .Some(end) = seek(g, near, { op => op is .Make { dst, shape: .Struct, .. } && (type_name(m, g, g.temp_ty(dst)) ?? "") == "std.tasks.Task" }) else { fail strange() }
+    let .Make { dst, .. } = op_at(g, end) else { fail strange() }
+    start_after(mut g, end)
+    let ops = g.blocks.rows[b].ops.clone()
+    let kept = [ops[k] for k in 0..sized.k]
+    // The scope's frame is read where it was.
+    if args[0] is .Temp { temp: t } && made_by(g, t) is .Some(read) { kept.push(blood.Ordinal.of(read.op)) }
+    kept.push(blood.Ordinal.of(at.op))
+    set_ops(mut g, b, kept)
+    set_term(mut g, b, .Goto { to: blood.Ordinal.of(end.block) })
+    let c = closures[blood.Ordinal.index(closure)].clone()
+    // The body ends by storing its outcome, a `Result`.
+    let body = c.body.clone()
+    let .Some(store) = seek(body, all_blocks(body), { op => op is .Intrinsic { row, .. } && blood.Name.name(row) == "cell_store_at" }) else { fail strange() }
+    let .Intrinsic { args: put, .. } = op_at(body, store) else { fail strange() }
+    let blood.cfg.Arg.Temp { temp: outcome } = put[1] else { fail strange() }
+    let .Some(made) = made_by(body, outcome) else { fail strange() }
+    stop_at(mut body, At { block: made.block, k: made.k + 1, op: made.op }, .Return { value: outcome })
+    c.body = body
+    .Some((at.op, Group { kind: .Fork, arms: [c], result: .Some(dst) }))
+}
+
+// Stopping. A function that may run in an arm, a timeout or an effect takes the signal that stops
+// it as its last parameter. One that never does stays an ordinary `async` function.
+
+/// Whether an arm forked in this graph can be stopped by another: a sibling that fails or wins,
+/// or a scope the code can cancel.
+pub fn arms_stop(m: Member, g: blood.cfg.Cfg, closures: Vec<blood.cfg.CfgClosure>) -> bool {
+    for op in g.ops.rows {
+        if !(tasks_op(m, op) is .Some(name) && name == "fork") { continue }
+        let closure = job_of(g, op) ?? continue
+        let body = closures[blood.Ordinal.index(closure)].body
+        if has_intrinsic(body, "cell_store_at") || seek(body, all_blocks(body), { x => tasks_op(m, x) is .Some(name) && name == "cancel" }).is_some() { break true }
+    } else { false }
+}
+
+/// Finds every function a stopped task may be in, from the tasks and effects down.
+pub fn find_stops(members: Map<str, Member>, parts: Vec<Part>, mut facts: Facts) {
+    let at = Map.new<str, Vec<u64>>()
+    for i in 0..parts.len() { at.push_entry(parts[i].key.clone(), i) }
+    let found: Vec<str> = []
+    // An operation counts its body alone, and any other member only its own.
+    for p in parts { stops_in(members, p, false, facts, mut found) }
+    while found.try_pop() is .Some(name) {
+        let .Some(old) = facts.known.get_view_str(name) else { continue }
+        if old.stops { continue }
+        let f = old.to_owned()
+        f.stops = true
+        facts.known.insert(name.clone(), f)
+        for i in at.lookup(name) ?? [] { stops_in(members, parts[i], true, facts, mut found) }
+    }
+}
+priv fn stops_in(members: Map<str, Member>, p: Part, on: bool, facts: Facts, mut found: Vec<str>) {
+    let .Some(m) = members.get_view_str(p.owner) else { return }
+    for i in p.from..p.to {
+        if i >= m.graphs.len() || p.key == m.name && i < m.ops { continue }
+        spread(m, m.graphs[i], m.graphs[i], m.held[i], facts, on, mut found)
+    }
+}
+priv fn spread(m: Member, root: blood.cfg.Cfg, g: blood.cfg.Cfg, held: Map<u32, Vec<u64>>, facts: Facts, on: bool, mut found: Vec<str>) {
+    let arms = on || arms_stop(m, g, root.closures.rows)
+    for op in g.ops.rows {
+        let .Call { callee, args, .. } = op else { continue }
+        let name = called(m, callee)
+        let to = fact_of(facts, name)
+        if on && !name.is_empty() { found.push(name.clone()) }
+        if callee is .Local { local } { for id in held.lookup(local) ?? [] { spread(m, root, root.closures.rows[id].body, held, facts, on, mut found) } }
+        for i in 0..args.len() {
+            let on_arm = if tasks_op(m, op).is_some() { arms } else if to.binding is .Some(b) && (is_effect(b) || is_stream(b)) { true } else { on && runs_now(to, i) }
+            for id in given_closures(g, held, args[i]) { spread(m, root, root.closures.rows[id].body, held, facts, on_arm, mut found) }
+        }
+    }
+}
+/// The name the facts know a callee by.
+pub fn called(m: Member, callee: blood.Callee) -> str {
+    if callee is .Op { slot, op } { op_key(row_label(m, m.env.slot.get_cloned(slot.to_u64())) ?? "", op) } else { callee_name(m, callee).to_owned() }
+}
+
+priv fn is_effect(b: Binding) -> bool { b.mark is .Effect && b.texts.len() > 0 && b.texts[0].ends_with("Effect") }
+/// `js.stream`, whose block ends when nobody reads on.
+priv fn is_stream(b: Binding) -> bool { b.mark is .Expr && b.texts.len() == 1 && b.texts[0] == "$$.stream(#0)" }
+/// What follows the name of a function's other version, which pauses for the functions given to it.
+pub fn twin_mark(p: Pause) -> str { match p { .Waits => "~async", .Yields => "~yields", .Never => "" } }
+
+// Lowering.
+
+/// What becomes of a function written in place.
+@derive(Copy)
+priv enum Fate {
+    /// The call it is given to runs it, or code of this function does.
+    Now
+    /// JavaScript keeps it.
+    Kept
+    Effect
+    /// JavaScript keeps it and expects a promise.
+    Promised
+    /// It makes the items of a stream.
+    Stream
+    /// JavaScript keeps it and expects a generator.
+    Generator
+}
+priv fn fate_of(c: Low, m: Member, g: Body, t: blood.cfg.TempId) -> Fate {
+    for op in g.cfg.ops.rows {
+        let .Call { callee, args, .. } = op else { continue }
+        for i in 0..args.len() {
+            if !(args[i] is .Temp { temp } && temp == t) { continue }
+            let to = fact_of(c.w.facts, called(m, callee))
+            let .Some(b) = to.binding else { return if runs_now(to, i) || !keeps(to, i) { .Now } else { .Kept } }
+            return if is_effect(b) { .Effect } else if is_stream(b) { .Stream } else if (b.texts.len() == 1 && b.texts[0] == "$$.generator(#0)") || speaks_of(m, callee, "js.Generator") { .Generator } else if callee_name(m, callee) == "react.use_action_state" || speaks_of(m, callee, "js.Promise") { .Promised } else if b.mark is .Import | .Construct | .Expr | .Effect { .Kept } else { .Now }
+        }
+    }
+    .Now
+}
+/// Whether the signature of a binding names a type, which says what JavaScript wants of a function it
+/// gets: a promise, or a generator.
+priv fn speaks_of(m: Member, callee: blood.Callee, name: str) -> bool {
+    let blood.Callee.Slot { slot } = callee else { return false }
+    let row = m.env.slot[slot.to_u64()]
+    let sig = m.env.sig_view(row.to_u64())
+    for node in sig.types.nodes { if node is .Named { slot: path, .. } && (row_label(m, blood.sig_walk(m.env, row, path, 0)) ?? "") == name { break true } } else { false }
+}
+
+/// A function written in place, as its fate wants it.
+priv fn closure_code(mut c: Low, m: Member, g: Body, dst: blood.cfg.TempId, id: blood.ClosureId) -> Js fails { Refused } {
+    let cl = written_in(c, m)[blood.Ordinal.index(id)]
+    let fate = fate_of(c, m, g, dst)
+    if !(fate is .Now) && forwards_to(m, cl) is .Some(def) && fact_of(c.w.facts, def.text).kind is .Component {
+        let sig = sig_named(m, def.text)
+        if (sig.generics.any { p => p.bounds.len() > 0 }) { fail Refused { text: "gives JavaScript the component `${def.text}` by itself, and it needs to know its type's traits, which only the component around it can pass; show it with `u.show`" } }
+        for service in needed(m, def.text, sig) { if service != TASKS { fail Refused { text: "gives JavaScript the component `${def.text}` by itself, and it needs `$service`, which only the component around it can pass; show it with `u.show`" } } }
+        return def
+    }
+    let does = closure_fact(c, m, blood.Ordinal.index(id))
+    check_yields(does)?
+    let waits = does.waits.clone()
+    let quiet = is_unit(cl.body, cl.ret)
+    if does.yields is .Some(path) && !(fate is .Now | .Generator) { fail Refused { text: "gives JavaScript a function that ${chain(path)} and that yields, and ${match fate { .Effect => "React runs an effect as an ordinary function", .Stream => "a stream takes what its `js.Out` is given", _ => "JavaScript takes it for an ordinary function; use `js.answer_yielding`" }}" } }
+    if waits is .Some(path) && fate is .Generator { fail Refused { text: "gives JavaScript a generator that ${chain(path)} and that waits; use `js.stream`, whose block can wait between the items it gives, or yield the promise to whoever runs the generator" } }
+    if waits is .Some(path) && !quiet && fate is .Kept | .Effect { fail Refused { text: "gives JavaScript a function that ${chain(path)} and that waits, and ${if fate is .Effect { "React needs the way to undo it at once; use `react.use_effect`, which stops an effect that waits" } else { "JavaScript needs its answer at once; use `js.answer_later`, which gives a promise" }}" } }
+    let yields = fate is .Generator || does.yields is .Some
+    let (signal, stops, through) = (c.signal, c.stops, c.through)
+    if fate is .Now {
+        // JavaScript may leave a generator at any `yield`, and nothing else in one stops.
+        c.stops = stops || yields
+        let f = function_of(mut c, m, cl.body, cl.params, .None)?
+        c.stops = stops
+        if yields { f.text = GENERATOR }
+        return f
+    }
+    c.signal = .None
+    c.through = .Never
+    let own: Option<u32> = if waits is .Some && fate is .Effect | .Stream { .Some(c.fresh("signal", .Param)) } else { .None }
+    c.signal = own
+    c.stops = own.is_some() || yields
+    let f = function_of(mut c, m, cl.body, cl.params, .None)?
+    c.signal = signal
+    c.stops = stops
+    c.through = through
+    if fate is .Promised && f.op is .Arrow { f.text = ASYNC }
+    if yields { f.text = GENERATOR }
+    let .Some(s) = own else { return f }
+    f.kids[0].kids.push(js_var(s))
+    if fate is .Stream { return f }
+    js_node(.Arrow, [js_node(.Params, []), js_node(.Seq, [js_node(.Return, [js_rt("task", [f])])])])
+}
+
+priv fn sig_named(m: Member, name: str) -> view blood.Sig from { m } {
+    for r in m.env.slot { if (row_label(m, .Some(r)) ?? "") == name { return m.env.sig_view(r.to_u64()) } }
+    m.sig
+}
+/// The value of a function that waits. When the task was stopped in the meantime the one that
+/// called it ends here.
+priv fn awaited(c: Low, move x: Js) -> Js {
+    let value = js_node(.Await, [x])
+    if c.signal is .Some(s) { js_rt("live", [js_var(s), value]) } else { value }
+}
+/// The value of a call to a function that pauses.
+priv fn paused(c: Low, p: Pause, move x: Js) -> Js {
+    match p { .Never => x, .Waits => awaited(c, x), .Yields => js_named(.Yield, "*", [x]) }
+}
+/// The value of a promise JavaScript made, which may not know that the task was stopped.
+priv fn awaited_js(c: Low, move x: Js) -> Js { awaited(c, if c.signal is .Some(s) { js_rt("until", [js_var(s), x]) } else { x }) }
+priv fn signal_of(c: Low, around: Option<u64>) -> Js {
+    if around is .Some(l) { return js_named(.Get, "signal", [js_var(l.to_u32())]) }
+    if c.signal is .Some(s) { js_var(s) } else { js_lit("undefined") }
+}
+
+/// One arm as a function of the signal that stops it.
+priv fn arm_code(mut c: Low, m: Member, a: blood.cfg.CfgClosure, stops: bool) -> Js fails { Refused } {
+    let (outer, on) = (c.signal, c.stops)
+    let own: Option<u32> = if stops { .Some(c.fresh("signal", .Param)) } else { .None }
+    c.signal = own
+    c.stops = on || stops
+    let f = function_of(mut c, m, a.body, a.params, .None)?
+    if f.op is .Arrow && f.kids[1].yields() { fail in_a_task() }
+    c.signal = outer
+    c.stops = on
+    if own is .Some(s) && f.kids[1].mentions(s) > 0 { f.kids[0].kids.push(js_var(s)) }
+    f
+}
+priv fn in_a_task() -> Refused { Refused { text: "yields in a task of its own (`all`, `race`, `with_timeout`, `fork` or `par_map`), and a generator has no tasks; yield outside of it" } }
+priv fn lower_group(mut c: Low, m: Member, g: Body, op: blood.cfg.Op, group: Group, mut out: Vec<Js>) fails { Refused } {
+    let .Call { dst, args, .. } = op else { fail strange() }
+    let stops = g.arms_stop || c.signal.is_some() || group.around.is_some()
+    let arms = [arm_code(mut c, m, a, stops)? for a in group.arms]
+    if group.kind is .Scope {
+        c.vars[temp_var(g, dst).to_u64()].name = "scope"
+        out.push(js_set(temp_var(g, dst), js_rt("scope", [signal_of(c, group.around), pass(mut c, m, g, args[1], false)?])))
+        return
+    }
+    let to = group.result ?? fail strange()
+    if group.kind is .Fork { out.push(js_set(temp_var(g, to), js_rt("fork", [pass(mut c, m, g, args[0], false)?, arms[0].clone()]))); return }
+    let call = if group.kind is .Timeout {
+        let ns = group.limit ?? fail strange()
+        js_rt("timeout", [signal_of(c, group.around), arg_value(c, m, g, ns)?, arms[0].clone()])
+    } else if group.kind is .All && !stops {
+        // Nothing can stop an arm here, so starting them all and waiting is enough.
+        for a in mut arms { a.text = ASYNC }
+        js_named(.Raw, "Promise.all(#0)", [js_node(.Arr, [js_call(a.clone(), []) for a in arms])])
+    } else {
+        js_rt(match group.kind { .All => "all", .Race => "race", _ => "raceOk" }, [signal_of(c, group.around), js_node(.Arr, arms)])
+    }
+    out.push(give(g, to, awaited(c, call)))
+}
+/// What is left of `Tasks` once every group is found: the end of a scope, and its token.
+priv fn lower_tasks(mut c: Low, m: Member, g: Body, name: str, dst: blood.cfg.TempId, args: Vec<blood.cfg.Arg>, mut out: Vec<Js>) fails { Refused } {
+    let on = if args.len() > 0 { arg_value(c, m, g, args[0])? } else { js_lit("undefined") }
+    out.push(give(g, dst, match name {
+        "scope_exit" => awaited(c, js_named(.Method, "exit", [on]))
+        "token" => on
+        "cancel" => js_named(.Method, "cancel", [on])
+        "is_cancelled" => js_named(.Get, "stopped", [on])
+        "width" | "carrier_limit" => js_lit("1")
+        _ => fail Refused { text: "uses `Tasks.$name`, which JavaScript output does not support" }
+    }))
+}
+
+/// Puts the signal where a binding's source says `#signal`.
+priv fn with_signal(signal: Option<u32>, text: str, mut kids: Vec<Js>) -> str {
+    if !text.contains("#signal") { return text.clone() }
+    if signal is .Some(s) { kids.push(js_var(s)); return text.replace("#signal", "#${kids.len() - 1}") }
+    text.replace(", { signal: #signal }", "").replace(", signal: #signal", "").replace(", #signal", "").replace("#signal", "undefined")
+}
+
+// Services.
+
+/// A service a function needs: which piece of evidence it is, and the value that holds it.
+pub struct Given { param: u32, value: Js }
+
+/// The JavaScript object that provides a service, or `None` for `Tasks`, which every JavaScript
+/// program has. A layer's own state follows the call's arguments, from `next` on.
+priv fn provider(c: Low, m: Member, g: Body, id: blood.EvidenceId, args: Vec<Js>, mut next: u64) -> Option<Js> fails { Refused } {
+    match g.cfg.evidence[blood.Ordinal.index(id)] {
+        .Bound { param, .. } => for s in c.services { if s.param == param { break .Some(s.value.clone()) } } else { .None }
+        .Impl { slot, inner, .. } => {
+            let row = blood.row_at(m.env, slot) ?? fail Refused { text: "uses a layer this build did not load" }
+            let name = row_label(m, .Some(row)) ?? ""
+            let blood.SigNode.Layer { state, services, .. } = m.env.sig_view(row.to_u64()).node else { fail Refused { text: "uses the layer `$name` in a way JavaScript output does not know" } }
+            let parts: Vec<Js> = []
+            for _ in state { parts.push(args[next].clone()); next += 1 }
+            for i in inner { if provider(c, m, g, i, args, mut next)? is .Some(x) { parts.push(x) } }
+            if (services.any { s => (row_label(m, blood.sig_walk(m.env, row, s, 0)) ?? "") == TASKS }) {
+                if !is_std(name) { fail Refused { text: "provides `$TASKS` with `$name`, and JavaScript runs its own tasks" } }
+                return .None
+            }
+            let def = js_named(.Def, name.to_owned(), [])
+            if parts.len() == 0 { return .Some(def) }
+            let made = js_call(def, parts)
+            made.text = LAYER
+            made.fixed = true
+            .Some(made)
+        }
+    }
+}
+/// The services in the `needs` of `name`, by their own names: each one a caller passes.
+priv fn needed(m: Member, name: str, sig: blood.Sig) -> Vec<str> {
+    let blood.SigNode.Fn { needs, .. } = sig.node else { return [] }
+    let out: Vec<str> = []
+    for n in needs {
+        let row = bound_row(m, name, n) ?? continue
+        if m.env.sig_view(row.to_u64()).takes_evidence() { out.push((row_label(m, .Some(row)) ?? "").to_owned()) }
+    }
+    out
+}
+/// The objects a call passes for the services its callee needs, each with its service's name.
+/// `from` is the first piece of evidence that is for a service, and `states` what the layers hold.
+priv fn providers(c: Low, m: Member, g: Body, name: str, sig: blood.Sig, evidence: Vec<blood.EvidenceId>, from: u64, states: Vec<Js>) -> Vec<(str, Js)> fails { Refused } {
+    let next: u64 = 0
+    let out: Vec<(str, Js)> = []
+    let e = from
+    for service in needed(m, name, sig) {
+        if e >= evidence.len() { fail Refused { text: "calls `$name` without the `$service` it needs" } }
+        if provider(c, m, g, evidence[e], states, mut next)? is .Some(x) { out.push((service.clone(), x)) }
+        else if service != TASKS { fail Refused { text: "calls `$name` without the `$service` it needs" } }
+        e += 1
+    }
+    out
+}
+/// A variable, or a prop for a component, for each service a definition needs.
+priv fn add_services(mut c: Low, m: Member, names: Vec<str>) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    for i in 0..names.len() {
+        if names[i] == TASKS { continue }
+        let id = c.fresh(service_word(names[i]), .User)
+        c.services.push(Given { param: (m.sig.generics.len() + i).to_u32(), value: js_var(id) })
+        out.push((names[i].clone(), id))
+    }
+    out
+}
+/// `app.TodoApi` as `todo_api`.
+priv fn service_word(name: str) -> str { snake(name[last_dot(name)..name.len()]) }
+priv fn service_prop(name: str) -> str { "$$${camel(service_word(name))}" }

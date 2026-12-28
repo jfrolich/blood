@@ -1,0 +1,543 @@
+/// The rules of React, judged on the checked graphs of the whole program before anything is
+/// printed. Each function gets a `Fact`: whether it is a component or a hook, whether calling it
+/// acts on something outside, and when it runs the functions it is given. The checks then follow
+/// calls through helpers, which a tool that reads one file can't do.
+namespace blood.js;
+
+/// The service every hook needs. `react.Render` is a bundle of it and `std.tasks.Tasks`.
+priv const RENDER: str = "react.Hooks"
+/// The service only a server component has, in the bundle `react.Server`.
+priv const SERVER: str = "react.OnServer"
+
+/// What a function is to React.
+@derive(Eq, Copy)
+pub enum Kind {
+    Plain
+    /// Makes one value when its module loads: `js.once`.
+    Once
+    /// Takes props or nothing and returns an element. Only React calls it.
+    Component
+    /// Draws while a component renders: any other function that has a `react.Ui` or returns an element.
+    Helper
+    Hook
+    /// React's own `use`, the one hook a condition may skip.
+    Use
+}
+
+/// How a function pauses: it waits for a promise, or yields to whoever runs it.
+@derive(Eq, Copy)
+pub enum Pause { Never, Waits, Yields }
+
+/// What the callers of a function need to know.
+pub struct Fact {
+    kind: Kind = .Plain
+    binding: Option<Binding> = .None
+    /// Per parameter: whether the call runs that function before it returns, and whether the
+    /// function may run after.
+    now: Vec<bool> = []
+    kept: Vec<bool> = []
+    /// The calls that lead to one that acts, this function's own first; `None` when it only computes.
+    acts: Option<Vec<str>> = .None
+    /// The same for a call that waits for a promise.
+    waits: Option<Vec<str>> = .None
+    /// The same for a call that yields, which makes the function a generator.
+    yields: Option<Vec<str>> = .None
+    /// Whether it may run in a task that can be stopped, and so takes the signal that stops it.
+    stops: bool = false
+    /// While a function is read, how the functions given to it pause.
+    through: Pause = .Never
+}
+pub fn Fact.pause(f: Fact) -> Pause { if f.yields is .Some { .Yields } else if f.waits is .Some { .Waits } else { .Never } }
+/// What is known of every function of the project, by name. `none` is for one this build did not
+/// load, which is one of `std`: it computes, and runs what it is given at once.
+pub struct Facts { known: Map<str, Fact>, none: Fact = Fact {} }
+/// The name `members` has no entry for: operation `i` of a service or a trait, whoever implements it.
+pub fn op_key(owner: str, i: u32) -> str { "$owner#$i" }
+
+/// The names of the services a function needs, and whether each has operations.
+pub fn needs_of(m: Member, sig: blood.Sig) -> Vec<(str, bool)> {
+    let blood.SigNode.Fn { needs, .. } = sig.node else { return [] }
+    let out: Vec<(str, bool)> = []
+    for n in needs {
+        let at = m.row(n)
+        let .Some(r) = at else { continue }
+        out.push(((row_label(m, at) ?? "").to_owned(), m.env.sig_view(r.to_u64()).takes_evidence()))
+    }
+    out
+}
+priv fn needs_render(m: Member) -> bool { for (name, _) in needs_of(m, m.sig) { if name == RENDER { break true } } else { false } }
+/// Whether a component only runs on a server, once: it may wait, and has no hooks.
+pub fn is_server(m: Member) -> bool { for (name, _) in needs_of(m, m.sig) { if name == SERVER { break true } } else { false } }
+
+/// The declared name of a type in a signature.
+priv fn sig_type(m: Member, t: blood.TyId) -> view str from { m } {
+    match m.sig.types.nodes[blood.Ordinal.index(t)] {
+        .Named { slot, .. } => row_label(m, m.row(slot)) ?? ""
+        .View { elem } | .Mut { elem } => sig_type(m, elem)
+        _ => ""
+    }
+}
+/// Whether a function has the shape of a component: it takes props or nothing, and returns an element.
+pub fn returns_element(m: Member) -> bool {
+    let blood.SigNode.Fn { ret, params, .. } = m.sig.node else { return false }
+    if params.len() > 1 || sig_type(m, ret) != "react.Element" { return false }
+    if params.len() == 0 { return true }
+    if !(params[0].binder is .View) { return false }
+    let blood.TyNode.Named { slot, .. } = m.sig.types.nodes[blood.Ordinal.index(params[0].ty)] else { return false }
+    is_props(m, m.row(slot))
+}
+
+priv fn kind_of(m: Member, b: Option<Binding>) -> Kind {
+    let blood.SigNode.Fn { params, ret, .. } = m.sig.node else { return .Plain }
+    if once_of(m) is .Some { return .Once }
+    let draws = sig_type(m, ret) == "react.Element" || (params.any { p => sig_type(m, p.ty) == UI })
+    if !draws && !needs_render(m) { return .Plain }
+    if b is .Some(x) && x.mark is .Import && x.texts.len() == 2 && x.texts[0] == "react" && x.texts[1] == "use" { return .Use }
+    if returns_element(m) && b is .None { return .Component }
+    if draws { .Helper } else { .Hook }
+}
+/// The block of a function whose whole body is `js.once { => .. }`.
+pub fn once_of(m: Member) -> Option<blood.ClosureId> {
+    let .Some(g) = m.body() else { return .None }
+    if g.header.param_count != 0 || g.blocks.rows.len() != 1 { return .None }
+    let made: Option<blood.ClosureId> = .None
+    let once = false
+    for op in g.ops.rows {
+        match op {
+            .Closure { closure, .. } => made = .Some(closure)
+            .Call { callee: .Slot { slot }, .. } => once = callee_name(m, .Slot { slot }) == "js.once"
+            .ScopeEnd | .Read => ()
+            _ => return .None
+        }
+    }
+    if once { made } else { .None }
+}
+
+pub fn callee_name(m: Member, callee: blood.Callee) -> view str from { m } {
+    match callee {
+        .Slot { slot } => row_label(m, m.env.slot.get_cloned(slot.to_u64())) ?? ""
+        .SelfRef => m.name
+        _ => ""
+    }
+}
+priv fn fact_of(facts: Facts, name: str) -> view Fact from { facts } { if facts.known.get_view_str(name) is .Some(f) { f } else { facts.none } }
+priv fn runs_now(f: Fact, i: u64) -> bool { f.now.get_cloned(i) ?? true }
+priv fn keeps(f: Fact, i: u64) -> bool { f.kept.get_cloned(i) ?? false }
+
+/// React hooks that run the function they are given after the render, or to read a store.
+priv const LATER: [str; 8] = ["useEffect", "useLayoutEffect", "useInsertionEffect", "useCallback", "useEffectEvent", "useImperativeHandle", "useSyncExternalStore", "useActionState"]
+
+priv fn binding_fact(m: Member, b: Binding, kind: Kind) -> Fact {
+    let blood.SigNode.Fn { params, ret, .. } = m.sig.node else { return Fact {} }
+    let calls = b.mark is .Import | .Expr | .Construct
+    // Yielding has a rule of its own.
+    let acts = calls && !b.pure && !b.yields && kind is .Plain
+    let name = if b.mark is .Effect { b.texts.get_cloned(0) ?? "" } else { b.texts.get_cloned(1) ?? "" }
+    let whole: Vec<str> = [m.name.clone()]
+    let of = sig_type(m, ret)
+    // JavaScript runs what makes the items when it wants one.
+    let later = acts || b.yields || of == "js.Fn" || of == "js.Iterable" || of == "js.Stream" || (kind is .Hook && (for h in LATER { if h == name { break true } } else { false }))
+    Fact { kind, binding: .Some(b.clone()), now: [!later for _ in params], kept: [true for _ in params], acts: if acts { .Some(whole.clone()) } else { .None }, waits: if b.waits { .Some(whole.clone()) } else { .None }, yields: if b.yields { .Some(whole.clone()) } else { .None } }
+}
+
+/// A body of a layer or an impl, and the operation it is one implementation of.
+priv struct OpBody { key: str, owner: str, at: u64, params: u64 }
+priv fn op_bodies(members: Map<str, Member>) -> Vec<OpBody> {
+    let out: Vec<OpBody> = []
+    for m in members.values_view() {
+        let name = m.name
+        match m.sig.node {
+            .Impl { target, .. } => {
+                let row = m.row(target) ?? continue
+                let of = (row_label(m, .Some(row)) ?? continue).to_owned()
+                if of == "std.Show" { continue }
+                for w in impl_ops(m) {
+                    let owner = if w.inherited { of.clone() } else { name.clone() }
+                    let .Some(from) = members.get_view_str(owner) else { continue }
+                    if w.at < from.ops { out.push(OpBody { key: op_key(of, w.op), owner, at: w.at, params: from.graphs[w.at].header.param_count.to_u64() }) }
+                }
+            }
+            .Layer { .. } => for o in layer_ops(m) {
+                out.push(OpBody { key: op_key(o.service, o.op), owner: if o.inherited { o.service.clone() } else { name.clone() }, at: o.at, params: o.params })
+            }
+            _ => ()
+        }
+    }
+    out
+}
+/// One operation of a layer: whose it is, and which body of the layer, or of the service whose
+/// default it takes, runs it.
+pub struct LayerOp { service: str, op: u32, name: str, at: u64, inherited: bool, params: u64 }
+pub fn layer_ops(m: Member) -> Vec<LayerOp> {
+    let blood.SigNode.Layer { services, routes, .. } = m.sig.node else { return [] }
+    let out: Vec<LayerOp> = []
+    let flat: u64 = 0
+    for s in services {
+        let row = m.row(s) ?? continue
+        let blood.SigNode.Service { ops, .. } = m.env.sig_view(row.to_u64()).node else { continue }
+        for i in 0..ops.len() {
+            let (at, inherited) = match routes[flat] {
+                .Written { body, .. } => (blood.Ordinal.index(body), false)
+                .Inherited { body, .. } => (blood.Ordinal.index(body), true)
+                _ => { flat += 1; continue }
+            }
+            flat += 1
+            out.push(LayerOp { service: (row_label(m, .Some(row)) ?? "").to_owned(), op: i.to_u32(), name: ops[i].name.clone(), at, inherited, params: ops[i].params.len() })
+        }
+    }
+    out
+}
+
+/// One method of a trait implementation, or the default of the trait it takes.
+@derive(Copy)
+pub struct ImplOp { op: u32, at: u64, inherited: bool }
+pub fn impl_ops(m: Member) -> Vec<ImplOp> {
+    let blood.SigNode.Impl { target, ops, .. } = m.sig.node else { return [] }
+    let row = m.row(target) ?? return []
+    let blood.SigNode.Trait { ops: methods, defaults, .. } = m.env.sig_view(row.to_u64()).node else { return [] }
+    let out: Vec<ImplOp> = []
+    for i in 0..methods.len() {
+        let op = i.to_u32()
+        if blood.impl_dense_op(ops, op) is .Some(at) { out.push(ImplOp { op, at: at.to_u64(), inherited: false }) }
+        else { for at in 0..defaults.len() { if defaults[at] == op { out.push(ImplOp { op, at, inherited: true }) } } }
+    }
+    out
+}
+
+/// A function of the project, or one implementation of an operation: the graphs that say what it
+/// does, `from` up to `to` of a member.
+/// `fixed` when nothing can be learned about it.
+priv struct Part { key: str, owner: str, from: u64, to: u64, fixed: bool = false }
+
+/// Reads every function of the project until no fact changes.
+pub fn facts_of(members: Map<str, Member>) -> Facts {
+    let facts = Facts { known: Map.with_capacity(members.len()) }
+    let parts: Vec<Part> = []
+    for m in members.values_view() {
+        let b = binding_of(m)
+        let kind = kind_of(m, b)
+        let n = if m.sig.node is .Fn { params, .. } { params.len() } else { 0 }
+        if b is .Some(x) { facts.known.insert(m.name.clone(), binding_fact(m, x, kind)); continue }
+        facts.known.insert(m.name.clone(), Fact { kind, now: Vec.filled(n, false), kept: Vec.filled(n, false) })
+        parts.push(Part { key: m.name.clone(), owner: m.name.clone(), from: 0, to: m.graphs.len(), fixed: kind is .Once })
+    }
+    for b in op_bodies(members) {
+        facts.known.insert(b.key.clone(), Fact { now: Vec.filled(b.params, false), kept: Vec.filled(b.params, false) })
+        parts.push(Part { key: b.key.clone(), owner: b.owner.clone(), from: b.at, to: b.at + 1 })
+    }
+    // Who names each definition: only they can learn something from news of it.
+    let users = Map.new<str, Vec<u64>>()
+    for i in 0..parts.len() { if members.get_view_str(parts[i].owner) is .Some(m) { for name in m.env.names { if members.contains_str(name) { users.push_entry(name.clone(), i) } } } }
+    let due = [!p.fixed for p in parts]
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..parts.len() {
+            if !due[i] { continue }
+            due[i] = false
+            let p = parts[i]
+            let .Some(m) = members.get_view_str(p.owner) else { continue }
+            if p.to > m.graphs.len() || !learn(m, p, mut facts) { continue }
+            changed = true
+            due[i] = true
+            if users.get_view_str(p.key[0..std.text.find(p.key, "#") ?? p.key.len()]) is .Some(who) { for u in who.view_of() { due[u] = !parts[u].fixed } }
+        }
+    }
+    find_stops(members, parts, mut facts)
+    facts
+}
+
+/// Adds what these graphs do to the fact called `key`, and says whether it is news.
+priv fn learn(m: Member, p: Part, mut facts: Facts) -> bool {
+    let old = fact_of(facts, p.key)
+    let new = Fact { kind: old.kind, now: old.now.clone(), kept: old.kept.clone(), acts: old.acts.clone(), waits: old.waits.clone(), yields: old.yields.clone() }
+    for i in p.from..p.to { walk(m, m.graphs[i], m.graphs[i], m.held[i], facts, false, mut new) }
+    let news = new.now != old.now || new.kept != old.kept || new.acts.is_some() != old.acts.is_some() || new.waits.is_some() != old.waits.is_some() || new.yields.is_some() != old.yields.is_some()
+    if news { facts.known.insert(p.key.clone(), new) }
+    news
+}
+/// What running a function written in place does. `through` is how the functions given to the one
+/// around it pause.
+pub fn closure_does(m: Member, root: blood.cfg.Cfg, held: Map<u32, Vec<u64>>, facts: Facts, id: u64, through: Pause) -> Fact {
+    let f = Fact { through, now: Vec.filled(root.header.param_count.to_u64(), false), kept: Vec.filled(root.header.param_count.to_u64(), false) }
+    walk(m, root, root.closures.rows[id].body, held, facts, false, mut f)
+    f
+}
+/// Functions of `std` that wait by themselves.
+pub fn std_waits(name: str) -> bool { name == "std.tasks.sleep" || name == "std.tasks.Task.join" || name == "std.tasks.Task.join_ok" }
+
+/// Which functions written in a definition each of its locals may hold.
+pub fn held_closures(root: blood.cfg.Cfg) -> Map<u32, Vec<u64>> {
+    let out = Map.new<u32, Vec<u64>>()
+    let count = root.closures.rows.len()
+    if count == 0 { return out }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..count + 1 {
+            let g: view blood.cfg.Cfg = if i == 0 { root } else { root.closures.rows[i - 1].body }
+            for op in g.ops.rows {
+                let .Fill { dst, src } = op else { continue }
+                let place = g.places.rows[blood.Ordinal.index(dst)]
+                let .Local { local } = place.root else { continue }
+                if place.steps.len() > 0 { continue }
+                let l = blood.Ordinal.index(local).to_u32()
+                for id in closures_in(g, out, src, 8) {
+                    if out.get_view(l) is .Some(known) && known.contains(id) { continue }
+                    out.push_entry(l, id)
+                    changed = true
+                }
+            }
+        }
+    }
+    out
+}
+/// The functions a temp may hold: made in place, read from a local, or joined from branches.
+priv fn closures_in(g: blood.cfg.Cfg, held: Map<u32, Vec<u64>>, t: blood.cfg.TempId, fuel: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if fuel == 0 { return out }
+    for op in g.ops.rows {
+        match op {
+            .Closure { dst, closure, .. } => if dst == t { out.push(blood.Ordinal.index(closure)) }
+            .Read { dst, site } => if dst == t {
+                match g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].root {
+                    .Local { local } => out.append_move(held.lookup(blood.Ordinal.index(local).to_u32()) ?? [])
+                    .Temp { temp } => if temp != t { out.append_move(closures_in(g, held, temp, fuel - 1)) }
+                    .Arena => ()
+                }
+            }
+            .Fill { dst, src } => if g.places.rows[blood.Ordinal.index(dst)].root is .Temp { temp } && temp == t && src != t { out.append_move(closures_in(g, held, src, fuel - 1)) }
+            _ => ()
+        }
+    }
+    out
+}
+priv fn given_closures(g: blood.cfg.Cfg, held: Map<u32, Vec<u64>>, a: blood.cfg.Arg) -> Vec<u64> {
+    match a {
+        .Temp { temp } => if g.types.nodes[blood.Ordinal.index(g.temp_ty(temp))] is .Closure | .Fn { closures_in(g, held, temp, 8) } else { [] }
+        .Site => if arg_local(g, a, 0) is .Some(l) { held.lookup(l) ?? [] } else { [] }
+    }
+}
+/// The local an argument names, when it is one whole local. What reads it is most often right
+/// before op `near`, the call.
+priv fn arg_local(g: blood.cfg.Cfg, a: blood.cfg.Arg, near: u64) -> Option<u32> {
+    let site = match a {
+        .Site { site } => site
+        .Temp { temp } => {
+            let n = g.ops.rows.len()
+            for back in 0..n { if g.ops.rows[(near + n - back) % n] is .Read { dst, site } && dst == temp { break site } } else { return .None }
+        }
+    }
+    let place = g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)]
+    if place.steps.len() > 0 { return .None }
+    if place.root is .Local { local } { .Some(blood.Ordinal.index(local).to_u32()) } else { .None }
+}
+
+/// Notes what a body does to its parameters, and the first call in it that acts. `later` when the
+/// body runs after the function returned.
+priv fn walk(m: Member, root: blood.cfg.Cfg, g: blood.cfg.Cfg, held: Map<u32, Vec<u64>>, facts: Facts, later: bool, mut f: Fact) {
+    for at in 0..g.ops.rows.len() { walk_call(m, root, g, at, held, facts, later, mut f) }
+}
+/// The same for op `at` alone.
+priv fn walk_call(m: Member, root: blood.cfg.Cfg, g: blood.cfg.Cfg, at: u64, held: Map<u32, Vec<u64>>, facts: Facts, later: bool, mut f: Fact) {
+    let params = root.header.param_count
+    let op = g.ops.rows[at]
+    let .Call { callee, args, evidence, .. } = op else { return }
+    let name = callee_name(m, callee)
+    let to: view Fact = facts.none
+    match callee {
+        .Local { local } => {
+            if local < params { note_through(mut f, later, m.name) }
+            if local < params && local.to_u64() < f.now.len() { if later { f.kept[local.to_u64()] = true } else { f.now[local.to_u64()] = true } }
+            else { for id in held.lookup(local) ?? [] { walk(m, root, root.closures.rows[id].body, held, facts, later, mut f) } }
+        }
+        .Op { slot, op: which } => {
+            let row = m.env.slot[slot.to_u64()]
+            let owner = row_label(m, .Some(row)) ?? ""
+            if tasks_op(m, op) is .Some(task) {
+                // A scope waits for its tasks, and the arms before it name what they wait for.
+                if task == "join_raw" || task == "scope_exit" { note(mut f.waits, later, [TASKS]) }
+            } else if facts.known.get_view_str(op_key(owner, which)) is .Some(known) {
+                to = known
+                let own = "$owner.${op_name(m, row, which)}"
+                if to.acts is .Some(path) && !later && f.acts is .None { f.acts = .Some(via(own, path)) }
+                if to.waits is .Some(path) && !later && f.waits is .None { f.waits = .Some(via(own, path)) }
+                if to.yields is .Some(path) && !later && f.yields is .None { f.yields = .Some(via(own, path)) }
+            } else if m.env.sig_view(row.to_u64()).node is .Service { note(mut f.acts, later, [owner.to_owned()]) }
+        }
+        _ => {
+            to = fact_of(facts, name)
+            // A render function that acts is refused itself.
+            if to.kind is .Plain && to.acts is .Some(path) && !later && f.acts is .None { f.acts = .Some(via(name.to_owned(), path)) }
+            // React waits for a component it shows.
+            if !(to.kind is .Component) && to.waits is .Some(path) && !later && f.waits is .None { f.waits = .Some(via(name.to_owned(), path)) }
+            if to.yields is .Some(path) && !later && f.yields is .None { f.yields = .Some(via(name.to_owned(), path)) }
+            if std_waits(name) { note(mut f.waits, later, [name.to_owned()]) }
+        }
+    }
+    if !later && f.acts is .None { for e in evidence { if impl_acts(m, g, facts, e) is .Some(path) { note(mut f.acts, later, path) } } }
+    for i in 0..args.len() {
+        for id in given_closures(g, held, args[i]) {
+            if runs_now(to, i) { walk(m, root, root.closures.rows[id].body, held, facts, later, mut f) }
+            if keeps(to, i) { walk(m, root, root.closures.rows[id].body, held, facts, true, mut f) }
+            // Whoever loops over the items runs it, most often right here.
+            if name == "js.generator" { let block = Fact {}; walk(m, root, root.closures.rows[id].body, held, facts, later, mut block); if block.acts is .Some(path) { note(mut f.acts, later, path) } }
+        }
+        if arg_local(g, args[i], at) is .Some(l) && l < params && l.to_u64() < f.now.len() {
+            if runs_now(to, i) { note_through(mut f, later, m.name) }
+            if runs_now(to, i) && !later { f.now[l.to_u64()] = true }
+            if keeps(to, i) || later { f.kept[l.to_u64()] = true }
+        }
+    }
+}
+priv fn note(mut known: Option<Vec<str>>, later: bool, move path: Vec<str>) { if !later && known is .None { known = .Some(path) } }
+priv fn note_through(mut f: Fact, later: bool, name: str) {
+    match f.through { .Waits => note(mut f.waits, later, [name.clone()]), .Yields => note(mut f.yields, later, [name.clone()]), .Never => () }
+}
+priv fn via(name: str, path: Vec<str>) -> Vec<str> {
+    let whole: Vec<str> = if path[0] == name { [] } else { [name.clone()] }
+    whole.append_move(path.clone())
+    whole
+}
+priv fn op_name(m: Member, row: u32, at: u32) -> view str from { m } {
+    match m.env.sig_view(row.to_u64()).node {
+        .Service { ops, .. } | .Trait { ops, .. } => ops[at.to_u64()].name
+        _ => ""
+    }
+}
+/// Whether a trait implementation handed to a call has a method that acts.
+priv fn impl_acts(m: Member, g: blood.cfg.Cfg, facts: Facts, id: blood.EvidenceId) -> Option<Vec<str>> {
+    let .Impl { slot, inner, .. } = g.evidence[blood.Ordinal.index(id)] else { return .None }
+    let row = blood.row_at(m.env, slot)
+    // Which operations of a layer run is known where they are called.
+    if row is .Some(r) && m.env.sig_view(r.to_u64()).node is .Layer { return .None }
+    let name = row_label(m, row) ?? ""
+    if fact_of(facts, name).acts is .Some(path) { return .Some(path.clone()) }
+    for i in inner { if impl_acts(m, g, facts, i) is .Some(path) { break .Some(path) } } else { .None }
+}
+
+// The checks.
+
+/// Refuses what React's rules forbid in one definition.
+pub fn check_rules(m: Member, facts: Facts) fails { Refused } {
+    let own = fact_of(facts, m.name)
+    if own.kind is .Hook && !is_hook_name(m.name) { fail Refused { text: "needs `react.Render`, so it is a hook, and React tells a hook by its name: start it with `use_`" } }
+    let server = own.kind is .Component && is_server(m)
+    if !server && own.kind is .Component | .Helper | .Hook && own.acts is .Some(path) { fail acting(path, "") }
+    if !server && own.kind is .Component | .Helper | .Hook && own.waits is .Some(path) { fail Refused { text: "${chain(path)} while rendering, and that waits, which a render can't; do it in an event handler or an effect, or give its promise to `react.use_promise`" } }
+    if own.kind is .Component | .Helper | .Hook && own.yields is .Some(path) { fail Refused { text: "${chain(path)} while rendering, and that yields, which only a generator can" } }
+    check_yields(own)?
+    // `std` calls the methods of its own traits, and wants the answer.
+    if m.sig.node is .Impl { target, .. } && is_std(row_label(m, m.row(target)) ?? "") {
+        for i in 0..m.graphs.len() {
+            let method = Fact {}
+            walk(m, m.graphs[i], m.graphs[i], m.held[i], facts, false, mut method)
+            if method.yields is .Some(path) { fail Refused { text: "${chain(path)} and that yields, which a method of `${row_label(m, m.row(target)) ?? ""}` can't; yield where the value is used" } }
+        }
+    }
+    for i in 0..m.graphs.len() {
+        let g = m.graphs[i]
+        let held = m.held[i]
+        check_graph(m, g, g, held, facts, own.kind, false)?
+        if own.kind is .Component | .Helper | .Hook { check_late(m, g, held, facts)? }
+        // React may run a block of children twice, wherever it is written.
+        for c in g.closures.rows {
+            if !is_children(m, g, c) { continue }
+            let block = Fact {}
+            walk(m, g, c.body, held, facts, false, mut block)
+            if block.acts is .Some(path) { fail acting(path, " in a block of children") }
+            if block.waits is .Some(path) { fail Refused { text: "${chain(path)} in a block of children, and that waits, which a render can't" } }
+            if block.yields is .Some(path) { fail Refused { text: "${chain(path)} in a block of children, and that yields, which only a generator can" } }
+        }
+    }
+}
+/// A generator that waits as well would be a third kind of function, and a stream does the same.
+priv fn check_yields(f: Fact) fails { Refused } {
+    if f.yields is .Some(path) && f.waits is .Some(wait) { fail Refused { text: "${chain(path)} and that yields, and it also ${chain(wait)} and that waits; make a `js.stream`, whose block can wait between the items it gives, or let whoever runs the generator do the waiting" } }
+}
+/// The calls that lead to one, for a message.
+pub fn chain(path: Vec<str>) -> str {
+    let out: str = "calls `${path[0]}`"
+    for i in 1..path.len() { out.push(", which calls `${path[i]}`") }
+    if path.len() > 1 { out.push(",") }
+    out
+}
+priv fn acting(path: Vec<str>, place: str) -> Refused {
+    Refused { text: "${chain(path)} while rendering$place, and that acts on something outside; do it in an event handler or an effect, or write `pure: true` in the binding if it only computes" }
+}
+priv fn is_hook_name(name: str) -> bool {
+    let short = name[last_dot(name)..name.len()]
+    short.starts_with("use_") || short == "use"
+}
+/// Whether a function written in place takes a `react.Ui`: a block of children.
+priv fn is_children(m: Member, g: blood.cfg.Cfg, c: blood.cfg.CfgClosure) -> bool {
+    c.params.any { p => is_named(m, g, g.locals.rows[blood.Ordinal.index(p)].ty, UI) }
+}
+
+/// Which blocks `from` reaches, never entering `without`.
+priv fn reached(g: blood.cfg.Cfg, from: Vec<blood.cfg.BlockId>, without: Option<u64>) -> Vec<bool> {
+    let seen: Vec<bool> = Vec.filled(g.blocks.rows.len(), false)
+    let work = from.clone()
+    while work.len() > 0 {
+        let b = blood.Ordinal.index(work.try_pop() ?? g.entry)
+        if seen[b] || without is .Some(w) && w == b { continue }
+        seen[b] = true
+        for to in blood.cfg.term_targets(g.blocks.rows[b].term) { work.push(to) }
+    }
+    seen
+}
+
+/// Functions passed by name that never run as plain functions: given to a binding, or to a
+/// function that only hands them on to one.
+priv fn handed_on(m: Member, root: blood.cfg.Cfg, held: Map<u32, Vec<u64>>, facts: Facts) -> Set<u64> {
+    let out = Set.new<u64>()
+    for i in 0..root.closures.rows.len() + 1 {
+        let g: view blood.cfg.Cfg = if i == 0 { root } else { root.closures.rows[i - 1].body }
+        for op in g.ops.rows {
+            let .Call { callee, args, .. } = op else { continue }
+            let to = fact_of(facts, callee_name(m, callee))
+            for k in 0..args.len() {
+                if !(to.binding is .Some) && runs_now(to, k) { continue }
+                for id in given_closures(g, held, args[k]) { let _ = out.insert(id) }
+            }
+        }
+    }
+    out
+}
+
+priv fn check_graph(m: Member, root: blood.cfg.Cfg, g: blood.cfg.Cfg, held: Map<u32, Vec<u64>>, facts: Facts, kind: Kind, nested: bool) fails { Refused } {
+    for b in 0..g.blocks.rows.len() {
+        for id in g.blocks.rows[b].ops {
+            let .Call { callee, .. } = g.ops.rows[blood.Ordinal.index(id)] else { continue }
+            let name = callee_name(m, callee)
+            let to = fact_of(facts, name)
+            if to.kind is .Component { fail Refused { text: "calls the component `$name` as a function; show it by name with `u.show`" } }
+            if !(to.kind is .Hook | .Use) { continue }
+            if to.binding is .Some && !is_hook_name(name) { fail Refused { text: "calls the hook `$name`, and React tells a hook by its name: start it with `use_`" } }
+            if nested { fail Refused { text: "calls the hook `$name` inside a block or callback; call it at the top of the component" } }
+            if kind is .Helper { fail Refused { text: "calls the hook `$name`, and this function only draws; call the hook in the component or in a `use_` function, and pass the result" } }
+            if !(kind is .Component | .Hook) { fail Refused { text: "calls the hook `$name` outside a component; only a function that says `needs { react.Render }` can" } }
+            if is_server(m) { fail Refused { text: "calls the hook `$name`, and a server component runs once, so it has none; move that part to a component that needs `react.Render`" } }
+            if to.kind is .Use { continue }
+            if reached(g, blood.cfg.term_targets(g.blocks.rows[b].term), .None)[b] { fail Refused { text: "calls the hook `$name` in a loop; React needs the same hooks in the same order on every render" } }
+            let around = reached(g, [g.entry], .Some(b))
+            for x in 0..around.len() {
+                if around[x] && g.blocks.rows[x].term is .Return | .Raise { fail Refused { text: "calls the hook `$name` only on some renders; call it before any condition or early return" } }
+            }
+        }
+    }
+    if nested { return }
+    let handed = handed_on(m, root, held, facts)
+    for i in 0..root.closures.rows.len() {
+        let c = root.closures.rows[i]
+        let .Some(passed) = forwards_to(m, c) else {
+            check_graph(m, root, c.body, held, facts, kind, true)?
+            continue
+        }
+        match fact_of(facts, passed.text).kind {
+            .Hook | .Use => fail Refused { text: "passes the hook `${passed.text}` as a value; call it at the top of the component" }
+            .Component => if !handed.contains(i) { fail Refused { text: "uses the component `${passed.text}` as a function; only React calls a component, so show it with `u.show`" } }
+            _ => ()
+        }
+    }
+}

@@ -227,7 +227,7 @@ pub fn resolve_decl_site_in_text(path: str, source: str, item_name: str, part: b
 }
 
 /// Validated byte offset where the stored item body begins after `smap.prefix_bytes`.
-priv fn store_body_lo(item_text: str, smap: blood.ingest.SourceMap) -> u64 {
+pub fn store_body_lo(item_text: str, smap: blood.ingest.SourceMap) -> u64 {
     let pfx = smap.prefix_bytes.to_u64()
     if pfx <= item_text.len && std.text.is_char_boundary(item_text, pfx) { pfx } else { 0u64 }
 }

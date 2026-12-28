@@ -30,7 +30,8 @@ pub struct Qv2Read {
     request: blood.query.QueryRequest
     roots: Vec<V2Root>
     /// Every definition the prepared store admits, by identity: a reader resolves a name once
-    /// here instead of trusting a second lookup at another pin.
+    /// here instead of trusting a second lookup at another pin. Empty when the caller asked for
+    /// no listing.
     entries: Vec<blood_core.DefEntry>
     /// The digest of each file's bytes as this evaluation captured them, before any override:
     /// a writer compares against it so an edit lands only on the bytes that were checked.
@@ -506,12 +507,15 @@ pub fn qv2_b2b_prepare_at(
 /// seal checked. With no sealed checkout for the admitted program (a cold request, a cache the
 /// check could not write, or a checkout that moved since the check) this answers none, and the
 /// caller evaluates the checkout privately with `qv2_b2b_prepare` instead.
+/// Listing every definition reads the whole catalog, `std` included. Without `listed`, `entries`
+/// stays empty when the seal proves the checkout, and a caller finds what it needs through `decls`.
 pub fn qv2_b2b_prepare_lint(
     inv: CliInvocation,
     root: str,
     mut lib: QueryStd,
     identity: blood.emit.BinaryIdentity,
     move owner: blood.store_v2.Session,
+    listed: bool,
     mut prof: blood.drive_core.RunProfile,
 ) -> Result<Option<Qv2Read>, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let fmt = inv.format
@@ -530,7 +534,6 @@ pub fn qv2_b2b_prepare_lint(
     let decls = k2_prepared_decls(mut owner, request.cache_dir, move raw_decls, sites)
     let sealed = k2_sealed_checkout_map(k2_sealed_checkout_digests(inv.db, owner.owner()), program)
     let Option.Some(observed) = sealed else { return Result<Option<Qv2Read>, blood.diag.Rendered>.Ok(Option<Qv2Read>.None) }
-    let entries = try { qv2_entries(mut owner)? } catch { fault => return Result<Option<Qv2Read>, blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt)) }
     let triple = match qv2_b2b_close_target(mut owner, sites, decls.view_of(), mut request, fmt) { .Ok(v) => v, .Err(e) => return .Err(e) }
     // Only this checkout's members are roots: a mounted library member is proven by its pack.
     // When `std/` is a local workspace member (`!mounted_std`), `ingest_mounted` still places
@@ -542,6 +545,7 @@ pub fn qv2_b2b_prepare_lint(
     let proven: Option<blood.query.QueryScope> = if matched_seal is .Some(seal) && owner.current().id() == owner.owner().head {
         qv2_b2b_reusable_lint_scope(seal, blood.query.CacheStamp.of(owner), request, mounted_std)
     } else { .None }
+    let entries = if !listed && proven is .Some && decls.len() > 0 { [] } else { try { qv2_entries(mut owner)? } catch { fault => return Result<Option<Qv2Read>, blood.diag.Rendered>.Err(qv2_b2b_qfault(fault, fmt)) } }
     request.scope = proven ?? .Roots(lint_k2_products(entries.view_of(), sites, mounted_std, .None))
     let staged_edit = qv2_edited_from_staged(inv.db, pre_edit_pin, request, sites)
     if qv2_wants_std_proofs(sites, request.upstream is .Some(_), staged_edit) { lib.proofs(disk, lib.pack_path(request.mode), sites.library.prefetch.clone(), mut request) }

@@ -1,0 +1,1180 @@
+/// Turns lowered statements into the JavaScript a person would write: temps folded into the
+/// expression that uses them, joins into `return`, `? :` and `&&`, and counted loops into `for`.
+/// Every step keeps the order effects happen in (`Effects.commutes`).
+namespace blood.js;
+
+/// Rewrites `root` until nothing changes.
+pub fn tidy(mut root: Js, mut vars: Vec<Var>) {
+    // Each round makes at least one change, and every change shrinks or straightens the code.
+    let before = root.print_of()
+    for _ in 0..root.size() + 40 {
+        let u = js_uses(root, vars.len())
+        let known: Vec<Option<Js>> = Vec.filled(vars.len(), .None)
+        let out: Vec<bool> = Vec.filled(vars.len(), false)
+        find_escapes(root, u, mut out)
+        name_values(root, mut vars, u, out, mut known)
+        find_known(root, vars, u, out, mut known)
+        if (known.any { k => k.is_some() }) {
+            settle(mut known)
+            let _ = put_known(mut root, known)
+            u = js_uses(root, vars.len())
+        }
+        tidy_node(mut root, vars, u)
+        end_function(mut root)
+        let after = root.print_of()
+        if after == before { return }
+        before = after
+    }
+}
+
+/// Marks variables set from what a loop or a `catch` names, and read outside of it, where that
+/// name means nothing.
+priv fn find_escapes(n: Js, u: Uses, mut out: Vec<bool>) {
+    if n.op is .For | .ForOf { mark_escapes(n, js_named_in(n.kids[0]), n, u, mut out) }
+    if n.op is .Catch { mark_escapes(n, [n.id], n, u, mut out) }
+    for k in n.kids { find_escapes(k, u, mut out) }
+}
+priv fn js_named_in(n: Js) -> Vec<u32> {
+    let out: Vec<u32> = if n.op is .Var { [n.id] } else { [] }
+    for k in n.kids { out.append_move(js_named_in(k)) }
+    out
+}
+priv fn mark_escapes(n: Js, names: Vec<u32>, scope: Js, u: Uses, mut out: Vec<bool>) {
+    let i = n.id.to_u64()
+    if n.op is .Set && (names.any { v => n.kids[0].names(v) }) && scope.mentions(n.id) < (u.reads[i] + u.writes[i]).to_u64() { out[i] = true }
+    for k in n.kids { mark_escapes(k, names, scope, u, mut out) }
+}
+
+/// Another name for all of a variable, as `if x is .Some(name)` gives, is that variable, and names
+/// it when it has no name yet.
+priv fn name_values(n: Js, mut vars: Vec<Var>, u: Uses, out: Vec<bool>, mut known: Vec<Option<Js>>) {
+    if n.op is .Set && n.kids[0].op is .Var {
+        let i = n.id.to_u64()
+        let from = n.kids[0].id.to_u64()
+        if vars[i].kind is .User && !out[i] && u.writes[i] == 1 && u.writes[from] == 1 && !u.shared[i] && !u.shared[from] {
+            if vars[from].kind is .Hidden { let own = vars[i].clone(); vars[from] = own }
+            known[i] = .Some(n.kids[0].clone())
+        }
+    }
+    for k in n.kids { name_values(k, mut vars, u, out, mut known) }
+}
+
+/// Hidden variables that stand for a value cheap to repeat.
+priv fn find_known(n: Js, vars: Vec<Var>, u: Uses, out: Vec<bool>, mut known: Vec<Option<Js>>) {
+    let i = n.id.to_u64()
+    if n.op is .Set && vars[i].kind is .Hidden && !out[i] && u.writes[i] == 1 {
+        let x = n.kids[0]
+        let cheap = match x.op {
+            .Lit | .Def | .Rt | .Import => true
+            .Text => u.reads[i] == 1 || x.text.len() < 24
+            .Var => u.writes[x.id.to_u64()] == 1 && !u.shared[x.id.to_u64()]
+            // A new list is one list, however often a loop reads it.
+            _ => u.reads[i] == 1 && js_effects(x, u).is_stable() && !x.calls() && !x.makes()
+        }
+        if cheap { known[i] = .Some(x.clone()) }
+    }
+    for k in n.kids { find_known(k, vars, u, out, mut known) }
+}
+priv fn settle(mut known: Vec<Option<Js>>) {
+    let some = [i for i in 0..known.len() if known[i].is_some()]
+    for _ in 0..8u64 {
+        let changed = false
+        for i in some {
+            if known[i].clone() is .Some(x) && put_known(mut x, known) {
+                known[i] = .Some(x)
+                changed = true
+            }
+        }
+        if !changed { return }
+    }
+}
+/// Whether `n` had any of them.
+priv fn put_known(mut n: Js, known: Vec<Option<Js>>) -> bool {
+    if n.op is .Set && known[n.id.to_u64()].is_some() { n = js_node(.Nothing, []); return true }
+    if n.op is .Var && known[n.id.to_u64()].clone() is .Some(x) { n = x; return true }
+    let changed = false
+    for k in mut n.kids { if put_known(mut k, known) { changed = true } }
+    changed
+}
+/// Whether evaluating the node makes a list or an object.
+priv fn Js.makes(n: Js) -> bool { n.op is .Arr | .Obj || n.kids.any { k => k.makes() } }
+/// Whether evaluating the node runs a call, which may trap even when it is pure.
+priv fn Js.calls(n: Js) -> bool {
+    match n.op {
+        .Call | .Method | .Raw | .Await | .Yield => true
+        .At => n.text == "checked"
+        .Arrow => false
+        _ => n.kids.any { k => k.calls() }
+    }
+}
+
+priv fn tidy_node(mut n: Js, vars: Vec<Var>, u: Uses) {
+    if n.op is .ForOf && n.text == ITEMS { drop_last(mut n.kids[2], .Continue, n.id) }
+    for k in mut n.kids { tidy_node(mut k, vars, u) }
+    match n.op {
+        .Seq => tidy_seq(mut n, vars, u)
+        .If => tidy_if(mut n)
+        .Block => tidy_block(mut n)
+        .Try => tidy_try(mut n, vars, u)
+        .Loop => tidy_loop(mut n, u)
+        .Concat => tidy_concat(mut n)
+        .ToStr => if n.kids[0].op is .Text { n = std.mem.take(mut n.kids[0]) }
+        .Un => if n.text == "!" { let x = std.mem.take(mut n.kids[0]); n = js_not(x) }
+        .Cond => n = choose(std.mem.take(mut n.kids[0]), std.mem.take(mut n.kids[1]), std.mem.take(mut n.kids[2]))
+        // Calling a function written in place is its body.
+        .Call => if n.kids[0].op is .Rt && n.kids[0].text == "mine" && n.kids[1].op is .Call && n.kids[1].kids[0].op is .Rt && (n.kids[1].kids[0].text == "share" || n.kids[1].kids[0].text == "clone") {
+            // A marked part that is about to change is a copy.
+            let copy = n.kids[1].clone()
+            copy.kids[0].text = "clone"
+            n = copy
+        } else if n.kids[0].op is .Arrow && n.kids.len() == 1 && (n.kids[0].text == ASYNC || n.kids[0].kids[1].waits()) {
+            // An `async` one that only waits for one promise is that promise.
+            let body = n.kids[0].kids[1].clone()
+            if body.kids.len() == 1 && body.kids[0].op is .Return | .Do && body.kids[0].kids.len() == 1 && body.kids[0].kids[0].op is .Await { n = body.kids[0].kids[0].kids[0].clone() }
+        } else if n.kids[0].op is .Rt && n.kids[0].text == "rest" && n.kids[1].op is .Raw && n.kids[1].text == "#0[Symbol.iterator]()" { n = n.kids[1].kids[0].clone() }
+        else if n.kids[0].op is .Rt && n.kids[0].text == "held" && n.kids[1].op is .Call && n.kids[1].kids[0] == js_named(.Rt, "some", []) { n = n.kids[1].kids[1].clone() }
+        else if n.kids[0].op is .Arrow && n.kids[0].text != GENERATOR && n.kids.len() == 1 {
+            let body = n.kids[0].kids[1]
+            if body.kids.len() == 1 && body.kids[0].op is .Return && body.kids[0].kids.len() == 1 { n = std.mem.take(mut n.kids[0].kids[1].kids[0].kids[0]) }
+        }
+        .Arrow => tidy_arrow(mut n, vars)
+        // Whoever waits for this function asks the same signal once more.
+        .Return => if n.kids.len() == 1 && n.kids[0].op is .Call && n.kids[0].kids[0].op is .Rt && n.kids[0].kids[0].text == "live" && n.kids[0].kids[2].op is .Await { n = js_node(.Return, [n.kids[0].kids[2].clone()]) }
+        // Nothing there and `undefined` are one to JavaScript, unless it overrides a spread.
+        .Obj => {
+            if overlaps(n.kids) { spread_out(mut n) }
+            if (n.kids.any { f => f.op is .Field && f.kids[0].is_lit("undefined") }) && !(n.kids.any { f => f.op is .Spread }) { n.kids = [f.clone() for f in n.kids if !(f.op is .Field && f.kids[0].is_lit("undefined"))] }
+        }
+        // What is absent takes the other side of `??` whichever way it is absent.
+        .Bin => if n.text == "??" && n.kids[0].op is .Raw && n.kids[0].text.starts_with("(") && n.kids[0].text.ends_with(" ?? undefined)") { let t = n.kids[0].text; n.kids[0].text = t[1..t.len() - 14].clone() }
+        .Raw => if n.text == "#0" && n.kids.len() == 1 { n = n.kids[0].clone() }
+            else if n.text == "#0()" && n.kids.len() == 1 && n.kids[0].op is .Arrow { n = js_call(n.kids[0].clone(), []) }
+            else if n.text == "undefined" { n = js_lit("undefined") }
+            else if n.text == "({ ...#0, [#1]: #2 })" && n.kids[1].op is .Text { n = js_node(.Obj, [js_node(.Spread, [n.kids[0].clone()]), js_named(.Field, n.kids[1].text, [n.kids[2].clone()])]) }
+            // What a library made has no defaults of Blood's in it.
+            else if n.text == "({ ...#0, ...#1 })" { n = js_node(.Obj, [js_node(.Spread, [n.kids[0].clone()]), Js { op: .Spread, fixed: true, kids: [n.kids[1].clone()] }]) }
+            else if n.text == "$$.refusing(#0)" && n.kids[0].op is .Arrow && gives_result(n.kids[0].kids[1]) { let f = n.kids[0].clone(); refuse(mut f.kids[1]); n = f }
+            else if n.text == "[]" { n = js_node(.Arr, []) }
+            else if n.text == "#0.push(#1)" { n = js_named(.Method, "push", n.kids.clone()) }
+        // Whoever gets props only reads them, so an original nothing changes needs no copy, and
+        // the same object again tells `memo` and effects that nothing changed.
+        .Elem => if n.kids[1].op is .Obj { for f in mut n.kids[1].kids { if f.op is .Field && copies_frozen(f.kids[0]) { let at: u64 = if f.kids[0].op is .Call { 1 } else { 0 }; let x = f.kids[0].kids[at].clone(); f.kids[0] = x } } }
+        _ => ()
+    }
+}
+
+/// The case and the content of a `Result` written in place.
+priv fn result_of(n: Js) -> Option<(str, Js)> {
+    if !(n.op is .Return) || n.kids.len() != 1 || !(n.kids[0].op is .Obj) || n.kids[0].kids.len() == 0 || n.kids[0].kids[0].text != "$$" { return .None }
+    let word = n.kids[0].kids[0].kids[0].text
+    if word != "Ok" && word != "Err" { return .None }
+    .Some((word.clone(), if n.kids[0].kids.len() == 2 { n.kids[0].kids[1].kids[0].clone() } else { js_lit("undefined") }))
+}
+/// Whether every way out of a function gives a `Result` written in place.
+priv fn gives_result(n: Js) -> bool {
+    if n.op is .Arrow { return true }
+    if n.op is .Return { return result_of(n).is_some() }
+    n.kids.all { k => gives_result(k) }
+}
+/// Gives the value of an `Ok`, and throws the error of an `Err`.
+priv fn refuse(mut n: Js) {
+    if n.op is .Arrow { return }
+    if result_of(n) is .Some((word, x)) { n = if word == "Ok" { js_node(.Return, [x]) } else { js_node(.Throw, [js_rt("fail", [js_text("js.Error"), x])]) }; return }
+    for k in mut n.kids { refuse(mut k) }
+}
+
+/// Whether an object spreads one written in place, or names a field twice.
+priv fn overlaps(fields: Vec<Js>) -> bool {
+    if (fields.any { f => f.op is .Spread && f.kids[0].op is .Obj }) { return true }
+    let seen = Set.new<str>()
+    fields.any { f => f.op is .Field && !seen.insert(f.text.clone()) }
+}
+/// `{ ...{ a: 1 }, b }` is `{ a: 1, b }`.
+priv fn spread_out(mut n: Js) {
+    let out: Vec<Js> = []
+    for k in n.kids {
+        let parts: Vec<Js> = if k.op is .Spread && k.kids[0].op is .Obj { k.kids[0].kids.clone() } else { [k.clone()] }
+        for p in parts {
+            if p.op is .Field { for old in mut out { if old.op is .Field && old.text == p.text && !mutates(old) { old = js_node(.Nothing, []) } } }
+            out.push(p.clone())
+        }
+    }
+    n.kids = [k.clone() for k in out if !(k.op is .Nothing)]
+}
+/// Props that are not written in place: their key goes apart, and their unset defaults go.
+pub fn key_props(mut n: Js) {
+    for i in 0..n.kids.len() { key_props(mut n.kids[i]) }
+    if !(n.op is .Elem) || !(n.kids[1].op is .Call) || !(n.kids[1].kids[0].op is .Rt) || n.kids[1].kids[0].text != "props" { return }
+    let from = n.kids[1].kids[1].clone()
+    let unset = n.kids[1].kids[2].clone()
+    let parts: Vec<Js> = if from.op is .Obj { from.kids.clone() } else { [js_node(.Spread, [from.clone()])] }
+    let out: Vec<Js> = []
+    for p in parts {
+        if p.op is .Field { if !(unset.kids.any { f => f.text == p.text && f.kids == p.kids }) { out.push(p.clone()) }; continue }
+        if p.fixed || unset.kids.len() == 0 { out.push(p.clone()); continue }
+        let keyed = for f in unset.kids { if f.text == "key" { break f.kids[0].clone() } } else { js_node(.Nothing, []) }
+        if !(keyed.op is .Nothing) { n.kids[2] = js_named(.Raw, if keyed.op is .Text { "#0.key || undefined" } else { "#0.key" }, [p.kids[0].clone()]) }
+        out.push(js_node(.Spread, [js_rt("props", [p.kids[0].clone(), js_node(.Obj, [f.clone() for f in unset.kids if f.text != "key"])])]))
+    }
+    n.kids[1] = js_node(.Obj, out)
+}
+
+priv fn copies_frozen(x: Js) -> bool { x.fixed && (x.op is .Method && x.text == "slice" || x.op is .Call && x.kids[0].op is .Rt && (x.kids[0].text == "clone" || x.kids[0].text == "share")) }
+
+/// `(x) => f(x)` is `f`, for a function of the project: those ignore extra arguments. So is a
+/// generator that only hands over to `f`.
+priv fn tidy_arrow(mut n: Js, vars: Vec<Var>) {
+    if n.kids[1].op is .Seq && n.kids[1].kids.len() > 0 {
+        let last = n.kids[1].kids.len() - 1
+        if n.kids[1].kids[last].op is .Return && n.kids[1].kids[last].kids.len() == 0 { n.kids[1].kids.truncate(last) }
+    }
+    // A function whose only step is to wait for a promise can give that promise.
+    if n.text != ASYNC && n.kids[1].kids.len() == 1 && n.kids[1].kids[0].op is .Return && n.kids[1].kids[0].kids.len() == 1 && n.kids[1].kids[0].kids[0].op is .Await { let x = n.kids[1].kids[0].kids[0].kids[0].clone(); n.kids[1].kids[0].kids[0] = x }
+    // A last parameter nobody named or reads says nothing.
+    while n.kids[0].kids.len() > 0 {
+        let p = n.kids[0].kids[n.kids[0].kids.len() - 1].id
+        if !(vars[p.to_u64()].kind is .Hidden) || n.kids[1].names(p) { break () }
+        let _ = n.kids[0].kids.try_pop()
+        continue
+    }
+    let names = n.kids[0].kids.clone()
+    if n.kids[1].kids.len() != 1 || names.len() == 0 { return }
+    let only = n.kids[1].kids[0]
+    if !(only.op is .Return | .Do) || only.kids.len() != 1 { return }
+    let call: view Js = only.kids[0]
+    if n.text == GENERATOR { if call.op is .Yield && call.text == "*" { call = call.kids[0] } else { return } }
+    if !(call.op is .Call) || !(call.kids[0].op is .Def) || call.kids.len() != names.len() + 1 { return }
+    for i in 0..names.len() { if call.kids[i + 1] != names[i] { return } }
+    let callee = call.kids[0].clone()
+    n = callee
+}
+
+priv fn tidy_concat(mut n: Js) {
+    let parts: Vec<Js> = []
+    let old = std.mem.take(mut n.kids)
+    for k in move old {
+        if k.op is .Concat {
+            for x in move k.kids { join_part(mut parts, x) }
+        } else { join_part(mut parts, k) }
+    }
+    n.kids = parts
+    if n.kids.len() == 0 { n = js_text("") }
+    else if n.kids.len() == 1 { n = std.mem.take(mut n.kids[0]) }
+}
+priv fn join_part(mut parts: Vec<Js>, move k: Js) {
+    if k.op is .Text {
+        if k.text.is_empty() && parts.len() > 0 { return }
+        let last = parts.len()
+        if last > 0 && parts[last - 1].op is .Text {
+            parts[last - 1].text.push(k.text)
+            return
+        }
+    }
+    // An empty first part only mattered while nothing followed it.
+    if parts.len() == 1 && parts[0].op is .Text && parts[0].text.is_empty() { parts.clear() }
+    parts.push(k)
+}
+
+/// `a ? b : c`, or the shorter operator it amounts to.
+priv fn choose(move cond: Js, move yes: Js, move no: Js) -> Js {
+    if yes.is_lit("true") { return if no.is_lit("false") { cond } else { js_named(.Bin, "||", [cond, no]) } }
+    if yes.is_lit("false") { return if no.is_lit("true") { js_not(cond) } else { js_named(.Bin, "&&", [js_not(cond), no]) } }
+    if no.is_lit("false") { return js_named(.Bin, "&&", [cond, yes]) }
+    // `x == null ? y : x` is `x ?? y`, when reading `x` twice is reading it once.
+    if cond.op is .Bin && cond.kids[1].is_lit("null") && !cond.kids[0].calls() {
+        if cond.text == "==" && cond.kids[0] == no { return js_named(.Bin, "??", [no, yes]) }
+        if cond.text == "!=" && cond.kids[0] == yes { return js_named(.Bin, "??", [yes, no]) }
+    }
+    if no.is_lit("true") { return js_named(.Bin, "||", [js_not(cond), yes]) }
+    js_node(.Cond, [cond, yes, no])
+}
+
+/// Raising what was caught again is throwing it on, and a `catch` that only does that is none.
+priv fn tidy_try(mut n: Js, vars: Vec<Var>, u: Uses) {
+    let error = n.kids[1].id
+    let body = as_seq(std.mem.take(mut n.kids[1].kids[0]))
+    let on = js_node(.Throw, [js_var(error)])
+    // Whoever catches a `js.Error` takes what JavaScript threw just as well.
+    let same = js_node(.Throw, [js_rt("fail", [js_text("js.Error"), js_rt("caught", [js_var(error)])])])
+    for k in mut body.kids {
+        if k == same { k = on.clone(); continue }
+        if k.op is .If && is_step(k.kids[1], same) { k.kids[1] = on.clone(); continue }
+        if !(k.op is .If) || !(k.kids[0].op is .Call) || !(k.kids[0].kids[0].op is .Rt) { continue }
+        let yes = as_seq(k.kids[1].clone())
+        let last = yes.kids.len()
+        if last == 0 || !(yes.kids[last - 1].op is .Throw) { continue }
+        if yes.kids[last - 1] == same { yes.kids[last - 1] = on.clone(); k.kids[1] = yes; continue }
+        if k.kids[0].kids[0].text != "failed" { continue }
+        let x = yes.kids[last - 1].kids[0].clone()
+        if x.op is .Call && x.kids[0] == js_named(.Rt, "fail", []) && x.kids[1] == k.kids[0].kids[2] && x.kids[2] == (Js { op: .Get, text: "value", fixed: true, kids: [js_var(error)] }) {
+            yes.kids[last - 1] = js_node(.Throw, [js_var(error)])
+            k.kids[1] = yes
+        }
+    }
+    // A failure that cleans up the way a stop does is a function that is left like any other.
+    let last = body.kids.len()
+    if last > 2 && body.kids[last - 1] == on && is_test(body.kids[last - 2], "leaving") && (["failed", "foreign", "passing"].any { t => is_test(body.kids[last - 3], t) }) {
+        let stop = as_seq(body.kids[last - 2].kids[1].clone())
+        stop.kids.push(on.clone())
+        if alike(as_seq(body.kids[last - 3].kids[1].clone()), stop, vars, u) { let _ = cut(mut body.kids, last - 3) }
+    }
+    // The last step throws whatever the others let through.
+    if step_count(body) > 0 && final_step(body) == on && (body.kids.all { k => k == on || k.op is .If && is_step(k.kids[1], on) && k.kids[2].kids.len() == 0 }) { n = std.mem.take(mut n.kids[0]) } else { n.kids[1].kids[0] = body }
+}
+
+/// Whether a step is an `if` without `else` that asks the runtime's `name`.
+priv fn is_test(n: Js, name: str) -> bool { n.op is .If && step_count(n.kids[2]) == 0 && n.kids[0].op is .Call && n.kids[0].kids[0] == js_named(.Rt, name, []) }
+/// Whether two pieces of code do the same: they may differ in labels, and in hidden variables that
+/// nothing outside of them names.
+priv fn alike(a: Js, b: Js, vars: Vec<Var>, u: Uses) -> bool {
+    let (names, labels) = (Map.new<u32, u32>(), Map.new<u32, u32>())
+    same_code(a, b, a, b, vars, u, mut names, mut labels)
+}
+priv fn same_code(a: Js, b: Js, in_a: Js, in_b: Js, vars: Vec<Var>, u: Uses, mut names: Map<u32, u32>, mut labels: Map<u32, u32>) -> bool {
+    if a.op != b.op || a.text != b.text || a.fixed != b.fixed || a.kids.len() != b.kids.len() { return false }
+    if a.id != b.id {
+        let known = if a.op is .Block | .Loop | .Break | .Continue { pair_up(mut labels, a.id, b.id) } else { a.op is .Var | .Set | .Catch && is_local(a.id, in_a, vars, u) && is_local(b.id, in_b, vars, u) && pair_up(mut names, a.id, b.id) }
+        if !known { return false }
+    }
+    for i in 0..a.kids.len() { if !same_code(a.kids[i], b.kids[i], in_a, in_b, vars, u, mut names, mut labels) { break false } } else { true }
+}
+priv fn is_local(v: u32, code: Js, vars: Vec<Var>, u: Uses) -> bool {
+    let i = v.to_u64()
+    vars[i].kind is .Hidden && code.mentions(v) + (if catches(code, v) { 1 } else { 0 }) == (u.reads[i] + u.writes[i]).to_u64()
+}
+priv fn catches(n: Js, v: u32) -> bool { n.op is .Catch && n.id == v || n.kids.any { k => catches(k, v) } }
+/// Whether `a` stands for `b`, and for nothing else before.
+priv fn pair_up(mut known: Map<u32, u32>, a: u32, b: u32) -> bool {
+    if known.lookup(a) is .Some(x) { return x == b }
+    if (known.values_view().any { x => x == b }) { return false }
+    known.insert(a, b)
+    true
+}
+
+priv fn tidy_if(mut n: Js) {
+    if n.kids[0].is_lit("true") { n = std.mem.take(mut n.kids[1]); return }
+    if n.kids[0].is_lit("false") { n = std.mem.take(mut n.kids[2]); return }
+    if n.kids[1].kids.len() == 0 && n.kids[2].kids.len() == 0 && n.kids[1].op is .Seq && n.kids[2].op is .Seq {
+        n = js_node(.Do, [std.mem.take(mut n.kids[0])])
+        return
+    }
+    if n.kids[1].op is .Seq && n.kids[1].kids.len() == 0 {
+        let cond = js_not(std.mem.take(mut n.kids[0]))
+        n = js_node(.If, [cond, std.mem.take(mut n.kids[2]), js_node(.Seq, [])])
+    }
+    let empty = n.kids[2].op is .Seq && n.kids[2].kids.len() == 0
+    if empty && n.kids[1].kids.len() == 1 && n.kids[1].op is .Seq && n.kids[1].kids[0].op is .If {
+        if n.kids[1].kids[0].kids[2].op is .Seq && n.kids[1].kids[0].kids[2].kids.len() == 0 {
+            let inner = std.mem.take(mut n.kids[1].kids[0])
+            n = js_node(.If, [js_named(.Bin, "&&", [std.mem.take(mut n.kids[0]), std.mem.take(mut inner.kids[0])]), std.mem.take(mut inner.kids[1]), js_node(.Seq, [])])
+        }
+    }
+}
+
+/// Removes a jump that goes where falling through goes anyway.
+priv fn drop_last(mut n: Js, op: Op, label: u32) {
+    match n.op {
+        .Seq => {
+            let k = n.kids.len()
+            if k > 0 { drop_last(mut n.kids[k - 1], op, label) }
+        }
+        .If => {
+            drop_last(mut n.kids[1], op, label)
+            drop_last(mut n.kids[2], op, label)
+        }
+        .Block => drop_last(mut n.kids[0], op, label)
+        .Try => {
+            drop_last(mut n.kids[0], op, label)
+            drop_last(mut n.kids[1].kids[0], op, label)
+        }
+        _ => if n.op == op && n.id == label && n.kids.len() == 0 { n = js_node(.Seq, []) }
+    }
+}
+priv fn count_jumps(n: Js, op: Op, label: u32) -> u64 {
+    let total: u64 = if n.op == op && n.id == label { 1 } else { 0 }
+    for k in n.kids { total += count_jumps(k, op, label) }
+    total
+}
+priv fn redirect(mut n: Js, from: Op, label: u32, to: Js) {
+    if n.op == from && n.id == label { n = to.clone(); return }
+    for k in mut n.kids { redirect(mut k, from, label, to) }
+}
+priv fn as_seq(move n: Js) -> Js { if n.op is .Seq { n } else { js_node(.Seq, [n]) } }
+priv fn step_count(n: Js) -> u64 { if n.op is .Seq { n.kids.len() } else { 1 } }
+priv fn first_step(n: Js) -> view Js { if n.op is .Seq { n.kids[0] } else { n } }
+priv fn final_step(n: Js) -> view Js { if n.op is .Seq { n.kids[n.kids.len() - 1] } else { n } }
+/// Whether the branch is that one statement.
+priv fn is_step(n: Js, only: Js) -> bool { step_count(n) == 1 && first_step(n) == only }
+priv fn as_seq_size(n: Js) -> u64 { if n.op is .Seq { n.size() } else { 1 + n.size() } }
+
+/// `if (c) { a; break at } b` at the end of the block `at` is `if (c) { a } else { b }`.
+priv fn otherwise(mut n: Js, label: u32) {
+    if n.op is .Block && n.kids.len() == 1 { otherwise(mut n.kids[0], label) }
+    if n.op is .Try { otherwise(mut n.kids[0], label); otherwise(mut n.kids[1].kids[0], label) }
+    if !(n.op is .Seq) { return }
+    let end = n.kids.len()
+    for i in 0..end {
+        if !(n.kids[i].op is .If) || i + 1 == end { continue }
+        if !n.kids[i].kids[1].jumps() || count_jumps(n.kids[i].kids[1], .Break, label) == 0 { continue }
+        let rest = as_seq(std.mem.take(mut n.kids[i].kids[2]))
+        rest.kids.append_move(cut_from(mut n.kids, i + 1))
+        n.kids[i].kids[2] = rest
+        otherwise(mut n.kids[i].kids[1], label)
+        otherwise(mut n.kids[i].kids[2], label)
+        return
+    }
+    if end > 0 && n.kids[end - 1].op is .Try { otherwise(mut n.kids[end - 1], label) }
+    if end > 0 && n.kids[end - 1].op is .If {
+        otherwise(mut n.kids[end - 1].kids[1], label)
+        otherwise(mut n.kids[end - 1].kids[2], label)
+    }
+}
+priv fn tidy_block(mut n: Js) {
+    let label = n.id
+    otherwise(mut n.kids[0], label)
+    drop_last(mut n.kids[0], .Break, label)
+    let body = as_seq(std.mem.take(mut n.kids[0]))
+    for i in 0..body.kids.len() { if i + 1 < body.kids.len() && body.kids[i].op is .Block && rest_at_jump(mut body.kids, i, Js { op: .Break, id: label }) { break } }
+    let k = body.kids.len()
+    // Leaving a block right after a loop is leaving the loop.
+    if k > 0 && body.kids[k - 1].op is .Loop | .For | .ForOf {
+        let own = body.kids[k - 1].id
+        redirect(mut body.kids[k - 1], .Break, label, Js { op: .Break, id: own })
+    }
+    if count_jumps(body, .Break, label) == 0 { n = body } else { n.kids = [body] }
+}
+
+priv fn tidy_loop(mut n: Js, u: Uses) {
+    let label = n.id
+    drop_last(mut n.kids[1], .Continue, label)
+    if n.kids[0].is_lit("true") && step_count(n.kids[1]) > 0 && first_step(n.kids[1]).op is .If {
+        let quit = Js { op: .Break, id: label }
+        let first = first_step(n.kids[1])
+        let on = is_step(first.kids[2], quit)
+        let off = !on && is_step(first.kids[1], quit)
+        // A loop that ends by returning is a loop, then the return.
+        let ends = first.kids[1].jumps() && final_step(first.kids[1]).op is .Return | .Throw && first.kids[2].kids.len() == 0 && count_jumps(n, .Break, label) == 0 && count_jumps(first.kids[1], .Continue, label) == 0
+        if on || off || ends {
+            let body = as_seq(std.mem.take(mut n.kids[1]))
+            let gate = cut(mut body.kids, 0)
+            let cond = std.mem.take(mut gate.kids[0])
+            if ends {
+                n.kids = [js_not(cond), body]
+                let turn = std.mem.take(mut n)
+                n = js_node(.Seq, [turn, as_seq(std.mem.take(mut gate.kids[1]))])
+                return
+            }
+            let side: u64 = if on { 1 } else { 2 }
+            body.kids.insert(0, std.mem.take(mut gate.kids[side])) ?? ()
+            n.kids = [if on { cond } else { js_not(cond) }, body]
+            return
+        }
+    }
+    let body = as_seq(std.mem.take(mut n.kids[1]))
+    // A counter below something can go up by one.
+    if n.kids[0].op is .Bin && n.kids[0].text == "<" && n.kids[0].kids[0].op is .Var && !u.shared[n.kids[0].kids[0].id.to_u64()] {
+        let i = n.kids[0].kids[0].id
+        for k in mut body.kids {
+            if !(k.op is .Set) { break }
+            if adds_one(k.kids[0], i) && k.kids[0].op is .Call { k.kids[0].id = NEVER_STOPS }
+            if k.id == i { break }
+        }
+    }
+    n.kids[1] = body
+}
+
+/// A last `return` without a value says nothing, in a function or in a block of children.
+priv fn end_function(mut n: Js) {
+    if n.op is .Arrow { drop_last(mut n.kids[1], .Return, 0) }
+    if n.op is .Kids { drop_last(mut n.kids[0], .Return, 0) }
+    for k in mut n.kids { end_function(mut k) }
+}
+
+priv fn tidy_seq(mut n: Js, vars: Vec<Var>, u: Uses) {
+    let s: Vec<Js> = []
+    let old = std.mem.take(mut n.kids)
+    for k in move old { flatten(mut s, k) }
+    let i: u64 = 0
+    while i < s.len() {
+        // One rewrite at a time: the next round sees fresh counts.
+        if rewrite_at(mut s, i, vars, u) { break }
+        i += 1
+    }
+    n.kids = s
+}
+priv fn flatten(mut out: Vec<Js>, move k: Js) {
+    if out.len() > 0 && out[out.len() - 1].jumps() { return }
+    match k.op {
+        .Seq => for x in move k.kids { flatten(mut out, x) }
+        .Nothing => ()
+        .Do => if !(k.kids[0].op is .Lit | .Var | .Nothing) { out.push(k) }
+        _ => out.push(k)
+    }
+}
+priv fn cut(mut s: Vec<Js>, at: u64) -> Js { s.remove(at) ?? js_node(.Nothing, []) }
+/// Takes everything from `from` on out of the list.
+priv fn cut_from(mut s: Vec<Js>, from: u64) -> Vec<Js> {
+    let out: Vec<Js> = []
+    while s.len() > from { out.push(cut(mut s, s.len() - 1)) }
+    out.reverse()
+    out
+}
+
+priv fn rewrite_at(mut s: Vec<Js>, i: u64, vars: Vec<Var>, u: Uses) -> bool {
+    let op = s[i].op
+    if op is .Set {
+        let v = s[i].id
+        let k = v.to_u64()
+        if u.reads[k] == 0 && !u.shared[k] {
+            if js_effects(s[i].kids[0], u).is_idle() { let _ = cut(mut s, i); return true }
+            if vars[k].kind is .Hidden { let x = std.mem.take(mut s[i].kids[0]); s[i] = js_node(.Do, [x]); return true }
+        }
+        if vars[k].kind is .Hidden && u.writes[k] == 1 && u.reads[k] == 1 && forward(mut s, i, u) { return true }
+        if u.writes[k] > 1 && !u.shared[k] && next_write(s, i, v) && forward(mut s, i, u) { return true }
+        if unpack(mut s, i, vars, u) || unpack_from(mut s, i, vars, u) { return true }
+    }
+    if op is .Do && !js_effects(s[i].kids[0], u).acts && stops_later(s, i, u) { let _ = cut(mut s, i); return true }
+    if op is .Do && js_effects(s[i].kids[0], u).is_idle() { let _ = cut(mut s, i); return true }
+    if op is .Try && i + 1 < s.len() && (merge_try(mut s, i) || part_in_try(mut s, i, vars, u) || rest_in_catch(mut s, i)) { return true }
+    if op is .Block && i + 1 < s.len() && rest_at_jump(mut s, i, js_node(.Nothing, [])) { return true }
+    if op is .If {
+        if pick(mut s, i) || same_jump(mut s, i) { return true }
+        // What follows a branch that leaves needs no `else`.
+        let leaves_yes = s[i].kids[1].jumps()
+        let leaves_no = s[i].kids[2].jumps()
+        if step_count(s[i].kids[2]) > 0 && (leaves_yes || leaves_no) {
+            let swap = !leaves_yes || (leaves_no && as_seq_size(s[i].kids[2]) < as_seq_size(s[i].kids[1]))
+            let no = as_seq(std.mem.take(mut s[i].kids[2]))
+            let yes = as_seq(std.mem.take(mut s[i].kids[1]))
+            let cond = std.mem.take(mut s[i].kids[0])
+            let (first, then) = if swap { (no, yes) } else { (yes, no) }
+            s[i] = js_node(.If, [if swap { js_not(cond) } else { cond }, first, js_node(.Seq, [])])
+            s.insert(i + 1, then) ?? ()
+            return true
+        }
+    }
+    if i + 1 < s.len() && op is .If | .Block | .Try && sink(mut s, i, vars, u) { return true }
+    if op is .Loop && (rest_in_loop(mut s, i) || counted(mut s, i, vars, u)) { return true }
+    if op is .For && each_item(mut s, i, vars, u) { return true }
+    if op is .For | .ForOf && comprehends(mut s, i, vars, u) { return true }
+    if op is .For | .ForOf && name_item(mut s[i], vars, u) { return true }
+    false
+}
+
+/// `if (c) { x = a } else { x = b }` as one statement, when both sides are short.
+priv fn pick(mut s: Vec<Js>, i: u64) -> bool {
+    if step_count(s[i].kids[1]) != 1 { return false }
+    let others = step_count(s[i].kids[2])
+    let next = others == 0 && i + 1 < s.len()
+    if others != 1 && !next || !(first_step(s[i].kids[1]).op is .Set | .Return) { return false }
+    let a = first_step(s[i].kids[1]).to_owned()
+    let b = if next { s[i + 1].clone() } else { first_step(s[i].kids[2]).to_owned() }
+    if a.op != b.op || !(a.op is .Set | .Return) || a.id != b.id || a.kids.len() != 1 || b.kids.len() != 1 { return false }
+    if next && !(a.op is .Return) { return false }
+    let x = a.kids[0].clone()
+    let y = b.kids[0].clone()
+    if a.op is .Set && (adds_to(x, a.id) || adds_to(y, a.id)) { return false }
+    let logic = x.is_lit("true") || x.is_lit("false") || y.is_lit("true") || y.is_lit("false")
+    // Elements read better as separate returns, and so do long or deeply nested choices.
+    if x.has_element() || y.has_element() || (!logic && (x.size() + y.size() > 40 || depth(x) + depth(y) > 2)) { return false }
+    let whole = Js { op: a.op, id: a.id, kids: [choose(s[i].kids[0].clone(), x, y)] }
+    s[i] = whole
+    if next { let _ = cut(mut s, i + 1) }
+    true
+}
+/// Whether the value is the variable's own text with more after it: `s += ..`.
+priv fn adds_to(x: Js, v: u32) -> bool { x.op is .Concat && x.kids[0].op is .Var && x.kids[0].id == v }
+priv fn Js.has_element(n: Js) -> bool { n.op is .Elem || n.kids.any { k => k.has_element() } }
+priv fn depth(n: Js) -> u64 { if n.op is .Cond { 1 + std.num.max(depth(n.kids[1]), depth(n.kids[2])) } else { 0 } }
+
+/// Whether the variable set at `i` is next used to compute its own next value, once: then
+/// nothing else sees the value it has now.
+priv fn next_write(s: Vec<Js>, i: u64, v: u32) -> bool {
+    for j in i + 1..s.len() {
+        let seen = s[j].mentions(v)
+        if seen == 0 { continue }
+        break s[j].op is .Set && s[j].id == v && seen == 2 && s[j].kids[0].op is .Concat && !captures(s[j], v)
+    } else { false }
+}
+priv fn captures(n: Js, v: u32) -> bool { if n.op is .Arrow { n.names(v) } else { n.kids.any { k => captures(k, v) } } }
+
+/// Whether what runs next evaluates the same value again, so a check at `i` tells nothing new.
+priv fn stops_later(s: Vec<Js>, i: u64, u: Uses) -> bool {
+    for j in i + 1..s.len() {
+        match runs_first(s[j], s[i].kids[0], u) {
+            .Placed => break true
+            .Blocked => break false
+            .Passed => ()
+        }
+    } else { false }
+}
+/// `.Placed` when `n` evaluates `x` before it does anything someone could notice.
+priv fn runs_first(n: Js, x: Js, u: Uses) -> Step {
+    if same_item(n, x) { return .Placed }
+    if n.op is .Arrow { return .Passed }
+    let sure: u64 = match n.op {
+        .If | .Cond | .Loop => 1
+        .Bin if n.text == "&&" || n.text == "||" || n.text == "??" => 1
+        .Raw | .For | .ForOf | .Try | .Kids => 0
+        _ => n.kids.len()
+    }
+    for k in 0..sure {
+        let step = runs_first(n.kids[k], x, u)
+        if !(step is .Passed) { return step }
+    }
+    let e = js_effects(n, u)
+    if e.acts || e.stops || e.leaves || e.writes.len() > 0 { .Blocked } else { .Passed }
+}
+
+/// `xs[i].n += 1`: the value reads the item about to change before anything else could stop it,
+/// so finding that item first stops in the same cases.
+priv fn checks_first(x: Js, place: Js, u: Uses) -> bool {
+    if place.op is .Get { return checks_first(x, place.kids[0], u) }
+    if !place.is_own() { return false }
+    let a = js_effects(x, u)
+    let b = js_effects(place, u)
+    a.stops = false
+    a.commutes(b) && runs_first(x, place, u) is .Placed
+}
+priv fn Js.is_own(n: Js) -> bool { n.op is .Call && n.kids[0].op is .Rt && n.kids[0].text == "own" }
+/// Whether `read` is the item that `place` is about to change, or the two are equal.
+priv fn same_item(read: Js, place: Js) -> bool {
+    if !place.is_own() { return if read.op is .Get && place.op is .Get { read.text == place.text && same_item(read.kids[0], place.kids[0]) } else { read == place } }
+    let key = place.kids[2]
+    let named = if key.op is .Text { read.op is .Get && read.text == key.text } else { read.op is .At && read.kids[1] == key }
+    named && same_item(read.kids[0], place.kids[1])
+}
+
+// Moving a value to its one use.
+
+@derive(Copy)
+priv enum Step { Passed, Placed, Blocked }
+
+priv fn forward(mut s: Vec<Js>, i: u64, u: Uses) -> bool {
+    let v = s[i].id
+    let e = js_effects(s[i].kids[0], u)
+    let calls = s[i].kids[0].calls()
+    let value = Option.Some(std.mem.take(mut s[i].kids[0]))
+    for j in i + 1..s.len() {
+        match place(mut s[j], v, mut value, e, calls, u) {
+            .Placed => { let _ = cut(mut s, i); return true }
+            .Blocked => break
+            .Passed => ()
+        }
+    }
+    if value.take() is .Some(x) { s[i].kids[0] = x }
+    false
+}
+
+/// Walks `n` in the order it runs, looking for the read of `v`. Only `.Placed` changes `n`.
+priv fn place(mut n: Js, v: u32, mut value: Option<Js>, e: Effects, calls: bool, u: Uses) -> Step {
+    if n.op is .Var && n.id == v {
+        if value.take() is .Some(x) { n = x }
+        return .Placed
+    }
+    let free = e.is_stable() && !e.marks
+    if !n.names(v) { return if free || e.commutes(js_effects(n, u)) || value is .Some(x) && checks_first(x, n, u) { .Passed } else { .Blocked } }
+    let still = e.is_stable() && !calls
+    // A binding's own function may run later, or more than once.
+    let inside = n.op is .Raw && n.text.contains("=>")
+    match n.op {
+        // So may these.
+        .Arrow | .Kids | .Loop | .Try | .Raw if inside || !(n.op is .Raw) => {
+            // The first run of a function written for a call cannot be told from later ones.
+            if !still || n.op is .Loop && value is .Some(x) && x.op is .Arr | .Obj { return .Blocked }
+            return any_place(mut n, 0, v, mut value, e, calls, u)
+        }
+        .For | .ForOf => {
+            let made = value is .Some(x) && x.op is .Arr | .Obj
+            if n.kids[n.kids.len() - 1].names(v) && (!still || made) { return .Blocked }
+            if n.op is .For && n.kids[2].names(v) && !still { return .Blocked }
+            return any_place(mut n, 1, v, mut value, e, calls, u)
+        }
+        .If | .Cond => {
+            let first = place(mut n.kids[0], v, mut value, e, calls, u)
+            if !(first is .Passed) { return first }
+            if (n.kids[1].names(v) || n.kids[2].names(v)) && (e.acts || calls) { return .Blocked }
+            // Only one side reads it, so the other side only has to be passable.
+            let side: u64 = if n.kids[1].names(v) { 1 } else if n.kids[2].names(v) { 2 } else { 0 }
+            if side > 0 { return place(mut n.kids[side], v, mut value, e, calls, u) }
+            return if e.commutes(js_effects(n, u)) { .Passed } else { .Blocked }
+        }
+        .Bin => {
+            if (n.text == "&&" || n.text == "||") && n.kids[1].names(v) && (e.acts || calls) { return .Blocked }
+        }
+        _ => ()
+    }
+    let inner = any_place(mut n, 0, v, mut value, e, calls, u)
+    if !(inner is .Passed) { return inner }
+    // The node's own step, after its operands.
+    if e.commutes(js_effects(n, u)) { .Passed } else { .Blocked }
+}
+priv fn any_place(mut n: Js, from: u64, v: u32, mut value: Option<Js>, e: Effects, calls: bool, u: Uses) -> Step {
+    for k in from..n.kids.len() {
+        // The target of a write is not read.
+        let step = place(mut n.kids[k], v, mut value, e, calls, u)
+        if !(step is .Passed) { return step }
+    }
+    .Passed
+}
+
+// Joins.
+
+/// `if (..) { t = a } else { t = b }; return t` returns from each side instead, and likewise
+/// sets the variable `t` was for.
+priv fn sink(mut s: Vec<Js>, i: u64, vars: Vec<Var>, u: Uses) -> bool {
+    if !(s[i + 1].op is .Return | .Set) || s[i + 1].kids.len() > 1 { return false }
+    let after = s[i + 1].clone()
+    if after.op is .Return && (after.kids.len() == 0 || after.kids[0].op is .Lit | .Text) && s[i].op is .Block {
+        // Leaving the block to return is returning.
+        let label = s[i].id
+        redirect(mut s[i], .Break, label, after)
+        return true
+    }
+    if !(after.op is .Return | .Set) || after.kids.len() != 1 || !(after.kids[0].op is .Var) { return false }
+    let v = after.kids[0].id
+    let k = v.to_u64()
+    if !(vars[k].kind is .Hidden) || u.reads[k] != 1 || u.shared[k] { return false }
+    let to = after
+    let trial = s[i].clone()
+    let done: u32 = 0
+    let ends: Vec<u32> = []
+    sink_into(mut trial, v, to, ends, true, mut done)
+    if done != u.writes[k] { return false }
+    s[i] = trial
+    let _ = cut(mut s, i + 1)
+    true
+}
+/// Replaces the writes of `v` that run right before the join. `last` when falling off the end of
+/// `n` reaches it; `ends` are the labels whose `break` does.
+priv fn sink_into(mut n: Js, v: u32, to: Js, ends: Vec<u32>, last: bool, mut done: u32) {
+    match n.op {
+        .Seq => {
+            let k = n.kids.len()
+            for j in 0..k {
+                let jumps = j + 2 == k && n.kids[j + 1].op is .Break && ends.contains(n.kids[j + 1].id)
+                sink_into(mut n.kids[j], v, to, ends, (last && j + 1 == k) || jumps, mut done)
+            }
+        }
+        .Set => if n.id == v && last {
+            n = Js { op: to.op, id: to.id, kids: [n.kids[0].clone()] }
+            done += 1
+        }
+        .Block => {
+            let inner = ends.clone()
+            if last { inner.push(n.id) }
+            sink_into(mut n.kids[0], v, to, inner, last, mut done)
+        }
+        .If => {
+            sink_into(mut n.kids[1], v, to, ends, last, mut done)
+            sink_into(mut n.kids[2], v, to, ends, last, mut done)
+        }
+        .Try => {
+            sink_into(mut n.kids[0], v, to, ends, last, mut done)
+            sink_into(mut n.kids[1].kids[0], v, to, ends, last, mut done)
+        }
+        .Loop | .For | .ForOf => { let b = n.kids.len() - 1; sink_into(mut n.kids[b], v, to, ends, false, mut done) }
+        _ => ()
+    }
+}
+
+/// `const t = f(); a = t[0]; b = t[1]` is `const [a, b] = f()`.
+priv fn unpack(mut s: Vec<Js>, i: u64, vars: Vec<Var>, u: Uses) -> bool {
+    let v = s[i].id
+    let k = v.to_u64()
+    if !(vars[k].kind is .Hidden) || u.writes[k] != 1 || u.reads[k] == 0 { return false }
+    let parts: Vec<Js> = []
+    for j in i + 1..s.len() {
+        if parts.len().to_u32() == u.reads[k] { break }
+        let p = s[j]
+        if !(p.op is .Set) || !(p.kids[0].op is .At) || !(p.kids[0].kids[0].op is .Var) || p.kids[0].kids[0].id != v || u.writes[p.id.to_u64()] != 1 { return false }
+        let want = p.kids[0].kids[1].text.clone()
+        while parts.len() < 8 && "${parts.len()}" != want { parts.push(js_node(.Nothing, [])) }
+        parts.push(js_var(p.id))
+    }
+    let named: u32 = 0
+    for p in parts { if p.op is .Var { named += 1 } }
+    if named != u.reads[k] || named == 0 { return false }
+    let from = s[i].kids[0].clone()
+    for _ in 0..named { let _ = cut(mut s, i + 1) }
+    s[i] = js_node(.Unpack, [js_node(.Arr, parts), from])
+    true
+}
+
+/// The same for a list that is already in a variable: `a = t[0]; b = t[1]`.
+priv fn unpack_from(mut s: Vec<Js>, i: u64, vars: Vec<Var>, u: Uses) -> bool {
+    if !(s[i].kids[0].op is .At) { return false }
+    let x = s[i].kids[0].clone()
+    if !x.fixed || !(x.kids[0].op is .Var) || !x.kids[1].is_lit("0") || !(vars[x.kids[0].id.to_u64()].kind is .Hidden) { return false }
+    let parts: Vec<Js> = []
+    for j in i..s.len() {
+        let p = s[j]
+        if !(p.op is .Set) || u.writes[p.id.to_u64()] != 1 || !(p.kids[0].op is .At) || p.kids[0].kids[0] != x.kids[0] || !p.kids[0].kids[1].is_lit("${parts.len()}") { break }
+        parts.push(js_var(p.id))
+    }
+    if parts.len() < 2 { return false }
+    for _ in 1..parts.len() { let _ = cut(mut s, i + 1) }
+    s[i] = js_node(.Unpack, [js_node(.Arr, parts), x.kids[0].clone()])
+    true
+}
+
+// Failures.
+
+/// Two calls in a row whose failures go to the same place share one `try`.
+priv fn merge_try(mut s: Vec<Js>, i: u64) -> bool {
+    if !(s[i + 1].op is .Try) { return false }
+    let next = s[i + 1].clone()
+    if !s[i].kids[1].kids[0].jumps() { return false }
+    rename(mut next.kids[1].kids[0], next.kids[1].id, s[i].kids[1].id)
+    if as_seq(next.kids[1].kids[0].clone()) != as_seq(s[i].kids[1].kids[0].clone()) { return false }
+    s[i].kids[0] = js_node(.Seq, [s[i].kids[0].clone(), next.kids[0].clone()])
+    let _ = cut(mut s, i + 1)
+    true
+}
+/// What only computes with the value the `try` gave can do so in the `try`: it cannot fail.
+priv fn part_in_try(mut s: Vec<Js>, i: u64, vars: Vec<Var>, u: Uses) -> bool {
+    if !(s[i + 1].op is .Set | .Return) || s[i + 1].kids.len() != 1 { return false }
+    let next = s[i + 1].clone()
+    if next.kids[0].calls() || next.has_element() || !s[i].kids[1].kids[0].jumps() || s[i].kids[0].jumps() { return false }
+    let body = as_seq(s[i].kids[0].clone())
+    if body.kids.len() == 0 || !(body.kids[body.kids.len() - 1].op is .Set) { return false }
+    let v = body.kids[body.kids.len() - 1].id
+    let k = v.to_u64()
+    if !(vars[k].kind is .Hidden) || u.writes[k] != 1 || u.reads[k] != 1 || u.shared[k] || next.kids[0].mentions(v) != 1 { return false }
+    let _ = cut(mut s, i + 1)
+    s[i].kids[0] = js_node(.Seq, [s[i].kids[0].clone(), next])
+    true
+}
+/// What follows a `try` that leaves only runs after its `catch`.
+priv fn rest_in_catch(mut s: Vec<Js>, i: u64) -> bool {
+    if !s[i].kids[0].jumps() { return false }
+    let all: Vec<Js> = [std.mem.take(mut s[i].kids[1].kids[0])]
+    all.append_move(cut_from(mut s, i + 1))
+    s[i].kids[1].kids[0] = js_node(.Seq, all)
+    true
+}
+/// What follows a block that only one jump reaches takes the place of that jump, unless a `try`
+/// around the jump would then catch its failures. `end` leaves the list, where something can.
+priv fn rest_at_jump(mut s: Vec<Js>, i: u64, end: Js) -> bool {
+    let label = s[i].id
+    if !s[i].kids[0].jumps() || !(s[s.len() - 1].jumps() || end.jumps()) || count_jumps(s[i], .Break, label) != 1 || in_try(s[i], label) { return false }
+    let rest = js_node(.Seq, cut_from(mut s, i + 1))
+    if !rest.jumps() { rest.kids.push(end.clone()) }
+    redirect(mut s[i], .Break, label, rest)
+    let body = std.mem.take(mut s[i].kids[0])
+    s[i] = body
+    true
+}
+/// The end of a loop is in its first step, so what follows it is for the one jump that gives up.
+priv fn rest_in_loop(mut s: Vec<Js>, i: u64) -> bool {
+    if i + 1 == s.len() || !s[i].kids[0].is_lit("true") || step_count(s[i].kids[1]) == 0 { return false }
+    let gate = first_step(s[i].kids[1])
+    let label = s[i].id
+    if !(gate.op is .If) || step_count(gate.kids[1]) == 0 || !(final_step(gate.kids[1]).op is .Return | .Throw) { return false }
+    if !s[s.len() - 1].jumps() || count_jumps(s[i], .Break, label) != 1 || in_try(s[i], label) { return false }
+    let rest = js_node(.Seq, cut_from(mut s, i + 1))
+    redirect(mut s[i], .Break, label, rest)
+    true
+}
+/// `if (a) break; if (b) break;` is `if (a || b) break;`.
+priv fn same_jump(mut s: Vec<Js>, i: u64) -> bool {
+    if i + 1 == s.len() || !(s[i + 1].op is .If) || step_count(s[i].kids[1]) != 1 || !s[i].kids[1].jumps() { return false }
+    if step_count(s[i].kids[2]) > 0 || step_count(s[i + 1].kids[2]) > 0 || !is_step(s[i + 1].kids[1], first_step(s[i].kids[1])) { return false }
+    let next = cut(mut s, i + 1)
+    s[i].kids[0] = js_named(.Bin, "||", [std.mem.take(mut s[i].kids[0]), std.mem.take(mut next.kids[0])])
+    true
+}
+priv fn in_try(n: Js, label: u32) -> bool {
+    if n.op is .Try && count_jumps(n.kids[0], .Break, label) > 0 { return true }
+    n.kids.any { k => in_try(k, label) }
+}
+
+// Loops.
+
+priv fn adds_one(n: Js, i: u32) -> bool {
+    // `$.add(i, 1)`, with the type when it is signed.
+    if n.op is .Call && n.kids[0].op is .Rt && n.kids[0].text == "add" { return n.kids[1].op is .Var && n.kids[1].id == i && n.kids[2].is_lit("1") }
+    let x = if n.op is .Call && n.kids[0].op is .Rt && n.kids.len() == 2 { n.kids[1].clone() } else { n.clone() }
+    x.op is .Bin && x.text == "+" && x.kids[0].op is .Var && x.kids[0].id == i && x.kids[1].is_lit("1")
+}
+/// A loop over a hidden counter is a `for`.
+priv fn counted(mut s: Vec<Js>, at: u64, vars: Vec<Var>, u: Uses) -> bool {
+    if !(s[at].kids[0].op is .Bin) { return false }
+    let cond = s[at].kids[0].clone()
+    let label = s[at].id
+    if !(cond.text == "<" || cond.text == "<=") || !(cond.kids[0].op is .Var) { return false }
+    let i = cond.kids[0].id
+    let k = i.to_u64()
+    if !(vars[k].kind is .Hidden) || u.writes[k] != 2 || u.shared[k] || cond.kids[1].names(i) { return false }
+    if step_count(s[at].kids[1]) == 0 { return false }
+    let end = final_step(s[at].kids[1])
+    if !(end.op is .Set) || end.id != i || !adds_one(end.kids[0], i) { return false }
+    let body = as_seq(s[at].kids[1].clone())
+    let _ = body.kids.try_pop()
+    if cond.text == "<=" {
+        // The last turn stops before the counter passes the end of its type.
+        let stop = body.kids.try_pop() ?? return false
+        if !(stop.op is .If) || stop.kids[0] != js_named(.Bin, "===", cond.kids.clone()) || !is_step(stop.kids[1], Js { op: .Break, id: label }) { return false }
+    }
+    let from = for back in 0..at {
+        let j = at - 1 - back
+        if s[j].op is .Set && s[j].id == i { break Option.Some(j) }
+        if s[j].names(i) { break Option<u64>.None }
+    } else { Option<u64>.None }
+    let .Some(start) = from else { return false }
+    let first = s[start].kids[0].clone()
+    let e = js_effects(first, u)
+    for j in start + 1..at { if !e.commutes(js_effects(s[j], u)) { return false } }
+    // Going to the step is `continue`.
+    let inner = js_node(.Seq, body.kids)
+    let n = inner.kids.len()
+    if n > 0 && inner.kids[n - 1].op is .Block {
+        let b = inner.kids[n - 1].id
+        redirect(mut inner, .Break, b, Js { op: .Continue, id: label })
+        inner.kids[n - 1] = inner.kids[n - 1].kids[0].clone()
+    }
+    drop_last(mut inner, .Continue, label)
+    if inner.mentions_written(i) { return false }
+    s[at] = Js { op: .For, text: cond.text.clone(), id: label, kids: [js_var(i), first, cond.kids[1].clone(), inner] }
+    let _ = cut(mut s, start)
+    true
+}
+/// Whether the last thing a loop does is to add to a list.
+priv fn fills(body: Js) -> bool {
+    if step_count(body) == 0 { return false }
+    let end = final_step(body)
+    if end.op is .If { return step_count(end.kids[1]) == 1 && fills(end.kids[1]) }
+    end.op is .Do && end.kids[0].op is .Method && end.kids[0].text == "push"
+}
+/// A loop that only fills a new list is `xs.filter(..).map(..)`.
+priv fn comprehends(mut s: Vec<Js>, at: u64, vars: Vec<Var>, u: Uses) -> bool {
+    if s[at].text == ITEMS || !(s[at].kids[0].op is .Var) || !fills(s[at].kids[s[at].kids.len() - 1]) { return false }
+    let k = s[at].clone()
+    let body = as_seq(k.kids[k.kids.len() - 1].clone())
+    let end = body.kids.try_pop() ?? return false
+    let only: Option<Js> = .None
+    if end.op is .If && as_seq(end.kids[2].clone()).kids.len() == 0 && as_seq(end.kids[1].clone()).kids.len() == 1 {
+        only = .Some(end.kids[0].clone())
+        end = as_seq(end.kids[1].clone()).kids[0].clone()
+    }
+    let push = end.op is .Do && end.kids[0].op is .Method && end.kids[0].text == "push"
+    if !push || !(end.kids[0].kids[0].op is .Var) { return false }
+    let list = end.kids[0].kids[0].id
+    let value = end.kids[0].kids[1].clone()
+    let l = list.to_u64()
+    if u.writes[l] != 1 || u.shared[l] || k.mentions(list) != 1 { return false }
+    let from = for j in 0..at { if s[j].op is .Set && s[j].id == list && s[j].kids[0].op is .Arr && s[j].kids[0].kids.len() == 0 { break j } } else { return false }
+    for j in from + 1..at { if s[j].names(list) { return false } }
+    if body.waits() || value.waits() || body.yields() || value.yields() || leaves(body) || (only is .Some(t) && (body.kids.len() > 0 || mutates(t) || mutates(value))) { return false }
+    if (for v in js_writes(k) { if u.writes[v.to_u64()] > 1 { break true } } else { false }) { return false }
+    let out = turns(k)
+    let item = k.kids[0].clone()
+    if only is .Some(t) { out = js_named(.Method, "filter", [out, js_node(.Arrow, [js_node(.Params, [item.clone()]), js_node(.Seq, [js_node(.Return, [t.clone()])])])]) }
+    if value != item || only is .None {
+        // Both functions name the item; a number of its own keeps the two apart.
+        body.kids.push(js_node(.Return, [value]))
+        out = js_named(.Method, "map", [out, js_node(.Arrow, [js_node(.Params, [item]), body])])
+    }
+    s[at] = js_set(list, out)
+    let _ = cut(mut s, from)
+    true
+}
+priv fn Js.mentions_written(n: Js, v: u32) -> bool { (n.op is .Set && n.id == v) || n.kids.any { k => k.mentions_written(v) } }
+
+/// The variable a place starts from.
+priv fn root_var(n: Js) -> Option<u32> {
+    match n.op {
+        .Var => .Some(n.id)
+        .Get | .At => root_var(n.kids[0])
+        _ => .None
+    }
+}
+/// How often `n` names `v` other than to index `list`.
+priv fn other_uses(n: Js, v: u32, list: Js) -> u64 {
+    if n.op is .At && n.kids[0] == list { return other_uses(n.kids[1], v, list) }
+    // `$.own(list, i)` puts another item there, and the list keeps its length.
+    if n.op is .Call && n.kids[0].op is .Rt && n.kids[0].text == "own" && n.kids[1] == list { return other_uses(n.kids[2], v, list) }
+    if n.op is .Var && n.id == v { return 1 }
+    let total: u64 = 0
+    for k in n.kids { total += other_uses(k, v, list) }
+    total
+}
+/// `for (let i = 0; i < xs.length; i++)` reads in range, and is `for (const x of xs)` when the
+/// index only fetches the item.
+priv fn each_item(mut s: Vec<Js>, at: u64, vars: Vec<Var>, u: Uses) -> bool {
+    let loop_ = s[at].clone()
+    let i = loop_.kids[0].id
+    let limit = loop_.kids[2].clone()
+    let held: Option<u64> = .None
+    if limit.op is .Var && vars[limit.id.to_u64()].kind is .Hidden && u.reads[limit.id.to_u64()] == 1 {
+        held = for j in 0..at { if s[j].op is .Set && s[j].id == limit.id { break Option.Some(j) } } else { Option<u64>.None }
+        let .Some(j) = held else { return false }
+        limit = s[j].kids[0].clone()
+    }
+    // An array of a fixed length, named or written in place.
+    if limit.op is .Lit && loop_.text == "<" && loop_.kids[1].is_lit("0") && loop_.kids[3].mentions(i) == 1 && loop_.kids[3].kids.len() > 0 && loop_.kids[3].kids[0].op is .Set {
+        let first = loop_.kids[3].kids[0].clone()
+        let item = first.kids[0].clone()
+        if item.op is .At && item.fixed && item.kids[1] == js_var(i) && item.kids[0].op is .Var {
+            let list = item.kids[0].id
+            let whole = for j in 0..at { if s[j].op is .Set && s[j].id == list && s[j].kids[0].op is .Arr && "${s[j].kids[0].kids.len()}" == limit.text { break true } } else { false }
+            if whole && u.writes[list.to_u64()] == 1 {
+                let body = loop_.kids[3].clone()
+                let _ = cut(mut body.kids, 0)
+                s[at] = Js { op: .ForOf, id: loop_.id, kids: [js_var(first.id), js_var(list), body] }
+                return true
+            }
+        }
+    }
+    if !(limit.op is .Get) || limit.text != "length" || loop_.text != "<" || loop_.kids[3].mentions_written(i) { return false }
+    let list = limit.kids[0].clone()
+    let .Some(root) = root_var(list) else { return false }
+    // The list must keep its length: nobody changes it, or the body only reaches items.
+    if !limit.fixed && other_uses(loop_.kids[3], root, list) > 0 { return false }
+    if held is .Some(h) { for j in h + 1..at { if s[j].names(root) { return false } } }
+    let body = loop_.kids[3].clone()
+    let safe = in_range(mut body, list, i)
+    let item_read = Js { op: .At, fixed: limit.fixed, kids: [list.clone(), js_var(i)] }
+    if body.kids.len() > 0 && loop_.kids[1].is_lit("0") && body.kids[0].op is .Set && body.kids[0].kids[0] == item_read && body.mentions(i) == 1 {
+        let item = js_var(body.kids[0].id)
+        let _ = cut(mut body.kids, 0)
+        s[at] = Js { op: .ForOf, id: loop_.id, kids: [item, list, body] }
+    } else if held.is_some() || safe {
+        s[at].kids[2] = limit
+        s[at].kids[3] = body
+    } else { return false }
+    if held is .Some(h) { let _ = cut(mut s, h) }
+    true
+}
+priv fn in_range(mut n: Js, list: Js, i: u32) -> bool {
+    let changed = false
+    if n.op is .At && n.text == "checked" && n.kids[0] == list && n.kids[1].op is .Var && n.kids[1].id == i {
+        n.text = ""
+        changed = true
+    }
+    for k in mut n.kids { if in_range(mut k, list, i) { changed = true } }
+    changed
+}
+/// A hidden counter the body first copies to a name takes that name.
+priv fn name_item(mut n: Js, vars: Vec<Var>, u: Uses) -> bool {
+    let i = n.kids[0].id
+    let last = n.kids.len() - 1
+    if n.kids[0].op is .Var && vars[i.to_u64()].kind is .Hidden && n.kids[last].kids.len() > 0 {
+        let first = n.kids[last].kids[0]
+        if first.op is .Set && first.kids[0].op is .Var && first.kids[0].id == i && u.writes[first.id.to_u64()] == 1 {
+            let to = first.id
+            let _ = cut(mut n.kids[last].kids, 0)
+            rename(mut n, i, to)
+            return true
+        }
+        // `for (const [a, b] of pairs)`.
+        if n.op is .ForOf && first.op is .Unpack && first.kids[1].op is .Var && first.kids[1].id == i && u.reads[i.to_u64()] == 1 {
+            let first = cut(mut n.kids[last].kids, 0)
+            n.kids[0] = std.mem.take(mut first.kids[0])
+            return true
+        }
+    }
+    false
+}
+priv fn rename(mut n: Js, from: u32, to: u32) {
+    if n.op is .Var | .Set && n.id == from { n.id = to }
+    for k in mut n.kids { rename(mut k, from, to) }
+}
+
+// Declarations.
+
+/// Where a variable is named, as the way down from the root by child number.
+priv struct Span {
+    /// The way to the first node that names it.
+    first: Vec<u32> = []
+    /// How much of that way every node that names it shares, or `None` when nothing does.
+    shared: Option<u64> = .None
+}
+priv fn spans_into(n: Js, mut way: Vec<u32>, mut out: Vec<Span>) {
+    if n.op is .Var | .Set | .Let | .Const {
+        let i = n.id.to_u64()
+        if out[i].shared is .Some(k) {
+            let same: u64 = 0
+            while same < k && same < way.len() && out[i].first[same] == way[same] { same += 1 }
+            out[i].shared = .Some(same)
+        } else { out[i] = Span { first: way.clone(), shared: .Some(way.len()) } }
+    }
+    for k in 0..n.kids.len() {
+        way.push(k.to_u32())
+        spans_into(n.kids[k], mut way, mut out)
+        let _ = way.try_pop()
+    }
+}
+
+/// Declares every variable at the innermost scope that holds all its uses: `const` when set
+/// once, where it is set.
+pub fn declare(mut root: Js, vars: u64) {
+    let u = js_uses(root, vars)
+    let spans: Vec<Span> = [Span {} for _ in 0..vars]
+    let way: Vec<u32> = []
+    spans_into(root, mut way, mut spans)
+    widen_unpacks(mut root, mut way, spans)
+    let set: Vec<bool> = Vec.filled(vars, false)
+    sets_in(root, mut set)
+    let lets: Vec<Let> = []
+    for v in 0..vars { if set[v] { let _ = declare_in(mut root, v.to_u32(), u.writes[v] == 1, 0, spans[v], mut lets) } }
+    // From the end, so what is added moves nothing that is still to come.
+    lets.sort_by { a, b => order_of(b, a) }
+    for one in move lets { put_let(mut root, one, 0) }
+}
+/// A `let` to add before the statement at `way`.
+priv struct Let { way: Vec<u32>, id: u32 }
+priv fn order_of(a: Let, b: Let) -> std.Ordering {
+    for i in 0..std.num.min(a.way.len(), b.way.len()) { if a.way[i] != b.way[i] { return a.way[i].cmp(b.way[i]) } }
+    if a.way.len() != b.way.len() { a.way.len().cmp(b.way.len()) } else { a.id.cmp(b.id) }
+}
+priv fn put_let(mut n: Js, one: Let, depth: u64) {
+    let k = one.way[depth].to_u64()
+    if depth + 1 == one.way.len() { n.kids.insert(k, Js { op: .Let, id: one.id }) ?? () } else { put_let(mut n.kids[k], one, depth + 1) }
+}
+/// `const [a, b] = f()` only names `a` and `b` in its own block; one read outside it is a write.
+priv fn widen_unpacks(mut n: Js, mut way: Vec<u32>, spans: Vec<Span>) {
+    for k in 0..n.kids.len() {
+        way.push(k.to_u32())
+        widen_unpacks(mut n.kids[k], mut way, spans)
+        let _ = way.try_pop()
+    }
+    if !(n.op is .Seq) { return }
+    let depth = way.len()
+    for i in 0..n.kids.len() {
+        if !(n.kids[i].op is .Unpack) { continue }
+        let inside = for p in n.kids[i].kids[0].kids {
+            if !(p.op is .Var) { continue }
+            let span = spans[p.id.to_u64()]
+            if (span.shared ?? 0) < depth || span.first[depth].to_u64() < i || (for d in 0..depth { if span.first[d] != way[d] { break true } } else { false }) { break false }
+        } else { true }
+        if !inside { n.kids[i].op = .Assign }
+    }
+}
+priv fn sets_in(n: Js, mut set: Vec<bool>) {
+    if n.op is .Set { set[n.id.to_u64()] = true }
+    if n.op is .Assign && n.kids[0].op is .Arr { for k in n.kids[0].kids { if k.op is .Var { set[k.id.to_u64()] = true } } }
+    // A parameter, loop variable or caught error is declared by what names it.
+    for k in n.kids { sets_in(k, mut set) }
+    if n.op is .Params { for k in n.kids { set[k.id.to_u64()] = false } }
+}
+/// Whether evaluating the value names the variable, other than in a function that runs later.
+priv fn names_now(n: Js, v: u32) -> bool { n.op is .Var && n.id == v || !(n.op is .Arrow) && (n.kids.any { k => names_now(k, v) }) }
+/// `n` is `depth` steps down the way of `span`.
+priv fn declare_in(mut n: Js, v: u32, once: bool, depth: u64, span: Span, mut lets: Vec<Let>) -> bool {
+    let .Some(shared) = span.shared else { return true }
+    if n.op is .Arrow && n.kids[0].names(v) { return true }
+    if n.op is .For | .ForOf && n.kids[0].names(v) { return true }
+    if n.op is .Catch && n.id == v { return true }
+    let first = if depth < span.first.len() { span.first[depth].to_u64() } else { for k in 0..n.kids.len() { if n.kids[k].names(v) { break k } } else { return true } }
+    let alone = if depth < span.first.len() { depth < shared } else { n.kids.count { k => k.names(v) } == 1 }
+    if !(n.op is .Seq) { return alone && declare_in(mut n.kids[first], v, once, depth + 1, span, mut lets) }
+    if n.kids[first].op is .Set && n.kids[first].id == v && !names_now(n.kids[first].kids[0], v) {
+        n.kids[first].op = if once { .Const } else { .Let }
+        return true
+    }
+    if alone && declare_in(mut n.kids[first], v, once, depth + 1, span, mut lets) { return true }
+    let way = [span.first[d] for d in 0..depth + 1]
+    lets.push(Let { way, id: v })
+    true
+}

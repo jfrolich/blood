@@ -634,7 +634,7 @@ fn exec_lint_v2_hooked(inv: CliInvocation, root: str, mut lib: QueryStd, identit
             let cold = blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD")
             let sealed = !cold && k2_sealed_checkout_digests(inv.db, owner.owner()) is Option.Some
             let replayed: Option<Qv2Read> = if sealed {
-                match qv2_b2b_prepare_lint(inv, root, mut lib, identity, move owner, mut prof)? {
+                match qv2_b2b_prepare_lint(inv, root, mut lib, identity, move owner, true, mut prof)? {
                     Result.Ok(value) => value
                     Result.Err(error) => return error
                 }

@@ -76,6 +76,7 @@ Package {
             exclude: ["compiler/query/*_tests.blood", "compiler/query/*_spec.blood"]
         }
         Batch { name: "lint", include: ["compiler/lint/*.blood"], exclude: ["compiler/*_tests.blood"] }
+        Batch { name: "js", include: ["compiler/js/*.blood"], exclude: ["compiler/*_tests.blood"] }
         Batch { name: "rewrite", include: ["compiler/rewrite/*.blood"], exclude: ["compiler/rewrite/*_tests.blood"] }
         Batch { name: "find", include: ["compiler/find/*.blood"], exclude: ["compiler/find/*_tests.blood"] }
         Batch { name: "ingest", include: ["compiler/ingest/*.blood"], exclude: ["compiler/ingest/lineage.blood", "compiler/*_tests.blood"] }
