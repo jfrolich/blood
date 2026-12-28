@@ -732,6 +732,34 @@ pub trait SoA {}
     }
 }
 
+test "a warm edit to a constant stays off fallback_full_stage and matches a cold check" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "qv2-const-edit")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        std.os.mkdir_all("$root/src")?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", batches: [Batch { name: \"app\", include: [\"src/\"] }] }\n"))?
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 95, b: 96, c: 97, d: 98 }, "")?
+        let off = blood.drive_core.RunProfile.off()
+        let warm = blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") != "1"
+        let lib = QueryStd {}
+        let inv = CliInvocation { db: "$dir/db", branch: "main", format: .Compact, cmd: .Check { names: [] } }
+        let prior = false
+        // A public and a private value, then a type that a reader refuses, and back.
+        for (size, limit, ok) in [("2", "u64 = 7", true), ("3", "u64 = 8", true), ("3", "bool = true", false), ("4", "u64 = 9", true)] {
+            std.sys.Fs.write("$root/src/app.blood", std.bytes.of_str("namespace app\npub const SIZE: u64 = $size\npriv const LIMIT: $limit\npub fn first() -> u64 { SIZE + LIMIT }\n"))?
+            let prof = qv2_test_profile()
+            let edited = qv2_run(inv, root, mut lib, id, mut prof)?
+            let cold_inv = CliInvocation { db: "$dir/cold-$size-$ok", ..inv.clone() }
+            let cold = qv2_run(cold_inv, root, mut lib, id, mut off)?
+            assert (edited.code == 0u8) == ok && edited.code == cold.code && edited.text == cold.text
+            if ok { assert qv2_accepted_key(inv.db)? == qv2_accepted_key(cold_inv.db)? }
+            if warm && prior { assert prof.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0 }
+            prior = true
+        }
+    }
+}
+
 priv const QV2E_PRIV_PATCH_DERIVER: str = """
 namespace d;
 pub struct V<T> { items: buf<T> }
