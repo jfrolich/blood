@@ -93,6 +93,7 @@ priv fn compared() -> react.Element needs { react.Render } {
             ["integers", "`number`", "*up to 64 bits, stops on overflow*"]
             ["a callback that reads a changed variable", "a lint rule can report it", "*doesn't build*"]
             ["one service in the page, in Wasm or on a native server", "JavaScript only", "*yes*"]
+            ["stopping work halfway", "pass an `AbortSignal` to every call", "*built in*, and `defer` runs"]
             ["a hook in a condition", "a lint rule reports it", "*doesn't build*"]
             ["effect dependencies", "by hand, with a lint rule", "*written by the build*"]
             ["npm packages", "*most have types*", "need bindings, by hand or generated"]
@@ -141,7 +142,7 @@ pub fn page() -> react.Element needs { react.Render } {
             ] })
             u.show(tour.parts.band, tour.parts.BandProps { id: "waiting", title: "Waiting", body: react.html { u => u.mount(tour.wait.waiting) }, notes: [
                 "`all`, `race` and `with_timeout` are part of the language."
-                "Work nobody needs is *stopped*, request included, so an old answer never replaces a new one."
+                "Work nobody needs is *stopped*, request included, so an old answer never replaces a new one. Its `defer` still runs."
             ] })
             u.show(tour.parts.band, tour.parts.BandProps { id: "places", title: "JavaScript, Wasm, server", body: react.html { u => u.mount(tour.places.places) }, notes: [
                 "One typed service, compiled to JavaScript, to Wasm and for the server. The code that calls it doesn't know where it runs."

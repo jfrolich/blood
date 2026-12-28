@@ -9,7 +9,7 @@ priv struct Piece { kind: Kind, text: str }
 priv struct Line { pieces: Vec<Piece>, indent: u64 }
 
 priv const BLOOD_WORDS: str = " namespace pub priv fn struct enum service layer bundle impl for in if else match let mut move needs fails fail try catch provide all race with_timeout while loop return break continue is true false self defer test assert const "
-priv const JS_WORDS: str = " import from export default function const let return if else for of async await try catch throw break continue new typeof true false null undefined as type interface instanceof "
+priv const JS_WORDS: str = " import from export default function const let return if else for while of yield async await try catch throw break continue new typeof true false null undefined as type interface instanceof "
 
 priv fn letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '$' || b >= 0x80 }
 

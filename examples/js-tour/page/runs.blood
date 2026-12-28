@@ -104,6 +104,46 @@ pub fn years() -> react.Element needs { react.Render } {
     }
 }
 
+priv fn tell(told: react.Set<Vec<str>>, line: str) { told.update { all => { let next = all.clone(); next.push(line.clone()); next } } }
+pub fn first() -> react.Element needs { react.Render } {
+    let (told, set_told) = react.use_state<Vec<str>>([])
+    let (busy, set_busy) = react.use_value(false)
+    react.html { u =>
+        u.button("Race two requests", disabled: busy, on_click: react.on { _ =>
+            set_busy.to(true)
+            set_told.to([])
+            tell(set_told, try { "The winner is ${tour.language.cleanup.first(js.on { line => tell(set_told, line) })?}." } catch { js.Error { message, .. } => "It failed: $message" })
+            set_busy.to(false)
+        })
+        u.ol(role: "status") { u => for i in 0..told.len() { u.li(key: "$i") { u => u.text(told[i]) } } }
+    }
+}
+
+pub fn primes() -> react.Element needs { react.Render } {
+    let (top, set_top) = react.use_value(30u32)
+    react.html { u =>
+        u.input(r#type: "range", min: "2", max: "100", aria_label: "Primes below", value: "$top", on_change: react.on { e => set_top.to(std.num.parse_u32(e.value()) ?? 2) })
+        u.p("Primes below $top:")
+        u.p_with(role: "status") { u => for p in tour.language.generators.below(top) { u.text("$p ") } }
+    }
+}
+
+pub fn launch() -> react.Element needs { react.Render } {
+    let (running, set_running) = react.use_value(false)
+    let (shown, set_shown) = react.use_state("")
+    let (closed, set_closed) = react.use_value(false)
+    react.use_effect { =>
+        if !running { return }
+        try { tour.language.streams.launch(10, js.on { text => set_shown.to(text.clone()) }, js.on_done { => set_closed.to(true) })? } catch { js.Error { message, .. } => set_shown.to(message) }
+        set_running.to(false)
+    }
+    react.html { u =>
+        u.button(if running { "Stop" } else { "Start" }, on_click: react.on { _ => { if !running { set_closed.to(false); set_shown.to("") }; set_running.to(!running) } })
+        u.p(shown, class_name: "result", role: "status")
+        if closed { u.p("The stream is closed.") }
+    }
+}
+
 pub fn title() -> react.Element needs { react.Render } {
     let (text, set_text) = react.use_state("Blood compiles to JavaScript")
     let post = tour.language.bindings.post(text)

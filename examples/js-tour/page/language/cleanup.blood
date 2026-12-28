@@ -1,0 +1,18 @@
+namespace tour.language.cleanup
+
+pub struct Planet { name: str }
+
+priv fn planet(id: u32, ms: u32) -> Planet needs { std.tasks.Tasks } fails { js.Error } {
+    js.fetch("/api/planet/$id?ms=$ms")?.json()?
+}
+
+priv fn ask(id: u32, ms: u32, say: js.Fn<fn(str) -> ()>) -> str needs { std.tasks.Tasks } fails { js.Error } {
+    say.send("Asked for planet $id.")
+    defer say.send("Closed planet $id.")
+    planet(id, ms)?.name
+}
+
+/// The planet that answers first. The other request is stopped where it waits.
+pub fn first(say: js.Fn<fn(str) -> ()>) -> str needs { std.tasks.Tasks } fails { js.Error } {
+    race { ask(3, 400, say)?, ask(8, 5000, say)? }
+}

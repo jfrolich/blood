@@ -1,0 +1,19 @@
+namespace tour.language.streams
+
+priv fn rest(ms: u32) needs { std.tasks.Tasks } { js.expr("new Promise((done) => setTimeout(done, #0))", wait: true) }
+
+/// Counts down to 1, and says when it ends or nobody listens any more.
+pub fn countdown(from: u32, closed: js.Fn<fn() -> ()>) -> js.Stream<u32> needs { std.tasks.Tasks } {
+    js.stream { out =>
+        defer closed.call()
+        for gone in 0..from {
+            out.give(from - gone)
+            rest(500)
+        }
+    }
+}
+
+pub fn launch(from: u32, show: js.Fn<fn(str) -> ()>, closed: js.Fn<fn() -> ()>) needs { std.tasks.Tasks } fails { js.Error } {
+    countdown(from, closed).each { n => show.send("$n") }?
+    show.send("Liftoff")
+}

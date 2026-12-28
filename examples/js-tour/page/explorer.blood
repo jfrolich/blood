@@ -4,7 +4,7 @@ namespace tour.explorer
 /// `file` is the path of the source without `.blood`.
 pub struct Example { name: str, file: str, note: str }
 
-pub const LANGUAGE: [Example; 10] = [
+pub const LANGUAGE: [Example; 13] = [
     Example { name: "functions", file: "language/functions", note: "Structs are plain objects and functions are plain functions. Blood knows that `price` is a whole number, so the total stops when it no longer fits." }
     Example { name: "enums", file: "language/enums", note: "A case is an object with a tag, or just its name when it holds nothing. `match` becomes `if`, and has to cover every case." }
     Example { name: "failures", file: "language/failures", note: "A function says what it can fail with, and its caller has to handle that or pass it on. In JavaScript a failure is an `Error` with the value in it." }
@@ -13,6 +13,9 @@ pub const LANGUAGE: [Example; 10] = [
     Example { name: "traits", file: "language/generics", note: "One generic function for every type with a place. What the type can do arrives as an extra argument, `placed`." }
     Example { name: "services", file: "language/services", note: "A function that needs the clock says so and gets it as an argument. A test gives it another clock, without mocking a module." }
     Example { name: "async", file: "language/waiting", note: "Blood has no `await`. The build knows which calls wait and prints `async` and `await` there. If one request fails, `all` stops the other." }
+    Example { name: "cleanup", file: "language/cleanup", note: "`defer` runs when a function is left, also when its task is stopped while it waits. Here the second request loses the race, never answers, and still closes." }
+    Example { name: "generators", file: "language/generators", note: "The block stops at `give` until the next item is wanted, so a list without an end is fine. JavaScript gets an ordinary iterable." }
+    Example { name: "streams", file: "language/streams", note: "A stream may wait between its items, and is an async iterable to JavaScript. Stop it halfway: the block ends where it is and runs its `defer`." }
     Example { name: "npm", file: "language/bindings", note: "One line binds a function from npm, or a piece of JavaScript. The rest of the code sees its Blood type." }
     Example { name: "programs", file: "language/program", note: "The same source also builds to a native binary. `run.js` calls its `main`, and this is what Node printed when this page was built." }
 ]
@@ -43,6 +46,9 @@ priv fn demo(p: DemoProps) -> react.Element needs { react.Render } {
             "language/generics" => u.mount(tour.runs.near)
             "language/services" => u.mount(tour.runs.greet)
             "language/waiting" => u.mount(tour.runs.years)
+            "language/cleanup" => u.mount(tour.runs.first)
+            "language/generators" => u.mount(tour.runs.primes)
+            "language/streams" => u.mount(tour.runs.launch)
             "language/bindings" => u.mount(tour.runs.title)
             "language/program" => u.mount(tour.runs.program)
             "idioms/state" => u.show(tour.idioms.state.counter, tour.idioms.state.CounterProps { start: 7, label: "Clicks" })
