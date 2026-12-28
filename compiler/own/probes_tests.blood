@@ -452,10 +452,11 @@ test "own: helper result pins the mutable slice place" {
     assert p.cfg.blocks.rows.len() > 0
     assert probe_actual(p) == "live_view"
 }
-test "own: retaining read parameter rejects a widened slice" {
-    let p = compile_probe("namespace p; fn keep(s: str) -> str { s.clone() }\nfn bad() -> str { let local = std.text.concat(\"hello\", \" world\"); keep(local[0..5]) }", ".bad")?
+/// A slice lent to a `str` formal is tagged `STR_CAP_BORROWED`, so the copy `keep` returns owns its bytes.
+test "own: a retaining read parameter takes a widened slice, which it copies" {
+    let p = compile_probe("namespace p; fn keep(s: str) -> str { s.clone() }\nfn good() -> str { let local = std.text.concat(\"hello\", \" world\"); keep(local[0..5]) }", ".good")?
     assert p.cfg.blocks.rows.len() > 0
-    assert probe_actual(p) == "view_escapes"
+    assert probe_actual(p) == "accepted"
     let f = compile_probe("namespace p; struct Row { name: str }\nfn copy_field(r: Row) -> str { r.name.clone() }", ".copy_field")?
     assert !probe_summary(f)?.transient.contains(0)
     let e = compile_probe("namespace p; fn copy_elem(xs: [str]) -> str { xs[0].clone() }", ".copy_elem")?
@@ -866,8 +867,9 @@ test "own: kept formals are transitive and call results are text origins" {
     assert !probe_summary(w)?.transient.contains(0)
     let len = compile_probe("namespace p; fn len(s: str) -> u64 { s.len }\nfn wrap(p: str) -> u64 { len(p) }", ".wrap")?
     assert probe_summary(len)?.transient.contains(0)
-    let bad = compile_probe("${keep}fn bad() -> str { let local = std.text.concat(\"hello\", \" world\"); wrap(local[0..5]) }", ".bad")?
-    assert probe_actual(bad) == "view_escapes"
+    // The copy owns its bytes, through a wrapper too.
+    let lent = compile_probe("${keep}fn lent() -> str { let local = std.text.concat(\"hello\", \" world\"); wrap(local[0..5]) }", ".lent")?
+    assert probe_actual(lent) == "accepted"
     let chained = compile_probe("${keep}fn get_slice(s: str) -> str { s[0..5] }\nfn bad() -> str { let local = std.text.concat(\"hello\", \" world\"); let sl = get_slice(local); keep(sl) }", ".bad")?
     assert probe_actual(chained) == "view_escapes"
     let good = compile_probe("namespace p; fn get_slice(s: str) -> str { s[0..5] }\nfn good(s: str) -> str { get_slice(s) }", ".good")?
@@ -1209,10 +1211,11 @@ test "own: a copy into a struct or buffer keeps its parameter" {
     let b = "namespace p; struct Boxed { s: str }\nfn keep_box(s: str) -> Boxed { Boxed { s: s.clone() } }\nfn keep_push(mut b: buf<str>, s: str) { std.buf_push<str>(mut b, s.clone()) }\n"
     assert !probe_summary(compile_probe(b, ".keep_box")?)?.transient.contains(0)
     assert !probe_summary(compile_probe(b, ".keep_push")?)?.transient.contains(1)
-    assert probe_actual(compile_probe("${b}fn bad() -> Boxed { let local = std.text.concat(\"hello\", \" world\"); keep_box(local[0..5]) }", ".bad")?) == "view_escapes"
-    assert probe_actual(compile_probe("${b}fn bad(mut out: buf<str>) { let local = std.text.concat(\"hello\", \" world\"); keep_push(mut out, local[0..5]) }", ".bad")?) == "view_escapes"
+    assert probe_actual(compile_probe("${b}fn lent() -> Boxed { let local = std.text.concat(\"hello\", \" world\"); keep_box(local[0..5]) }", ".lent")?) == "accepted"
+    assert probe_actual(compile_probe("${b}fn lent(mut out: buf<str>) { let local = std.text.concat(\"hello\", \" world\"); keep_push(mut out, local[0..5]) }", ".lent")?) == "accepted"
+    // Lent as a view, the formal gives the caller a copy; the view beside it still borrows.
     let d = "namespace p; fn sneaky(s: str) -> (view str, str) { (s[0..1], s.clone()) }\n"
-    assert probe_actual(compile_probe("${d}fn bad() -> str { let local = std.text.concat(\"hello\", \" world\"); let r = sneaky(local[0..5]); r.1 }", ".bad")?) == "view_escapes"
+    assert probe_actual(compile_probe("${d}fn lent() -> str { let local = std.text.concat(\"hello\", \" world\"); let r = sneaky(local[0..5]); r.1 }", ".lent")?) == "accepted"
     assert probe_actual(compile_probe("namespace p; fn get_slice(s: str) -> str { s[0..5] }\nfn good() -> u64 { let local = std.text.concat(\"hello\", \" world\"); get_slice(local).len }", ".good")?) == "accepted"
 }
 
@@ -2299,9 +2302,11 @@ test "own audit 49: a text formal handed to an open callback is kept, through ev
     let lit = "${apply}fn lit(s: str) -> u64 { apply(|t: str| -> u64 { t.len }, s) }\n"
     let l = probe_summary(compile_probe(lit, ".lit")?)?
     assert !l.transient.contains(0u32)
-    // A borrowed view handed to the kept formal escapes into whatever the callback keeps.
-    assert probe_actual(compile_probe("${apply}fn bad(f: |str| -> u64, w: view str) -> u64 { apply(f, w) }", ".bad")?) == "view_escapes"
-    assert probe_actual(compile_probe("${outer}fn bad(f: |str| -> u64, w: view str) -> u64 { outer(f, w) }", ".bad")?) == "view_escapes"
+    // A borrowed view handed to the kept formal is tagged, so the copy the callback keeps owns its
+    // bytes. One that keeps the borrow is refused where the lender dies.
+    assert probe_actual(compile_probe("${apply}fn lent(f: |str| -> u64, w: view str) -> u64 { apply(f, w) }", ".lent")?) == "accepted"
+    assert probe_actual(compile_probe("${outer}fn lent(f: |str| -> u64, w: view str) -> u64 { outer(f, w) }", ".lent")?) == "accepted"
+    assert probe_actual(compile_probe("${apply}fn bad() -> str { let dst: view str = \"\"; { let l = std.text.concat(\"a\", \"b\"); let _ = apply(|t: str| -> u64 { dst = t; 1u64 }, l[0..1]) }; dst.clone() }", ".bad")?) == "view_escapes"
     // A formal only read beside the callback, never handed to it, stays transient.
     let side = probe_summary(compile_probe("namespace p; fn side(f: |u64| -> u64, s: str) -> u64 { f(s.len) }", ".side")?)?
     assert side.transient.contains(1u32)

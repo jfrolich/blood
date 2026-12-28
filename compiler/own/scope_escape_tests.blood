@@ -804,9 +804,9 @@ fn t_ok_42(mut dst: view str) -> u64 { let x = slice_owned(make_str()); x.len + 
         ("t_loop_rem", "view_escapes"),
         ("t_loop_stash_in", "view_escapes"),
         ("t_loop_stash_out", "view_escapes"),
-        ("t_loop_slice", "view_escapes"),
+        ("t_loop_slice", "accepted"),
         ("t_loop_push", "view_escapes"),
-        ("t_loop_push_slice", "view_escapes"),
+        ("t_loop_push_slice", "accepted"),
         ("t_loop_wrap", "view_escapes"),
         ("t_loop_u", "view_escapes"),
         ("t_loop_opt", "view_escapes"),
@@ -822,10 +822,11 @@ fn t_ok_42(mut dst: view str) -> u64 { let x = slice_owned(make_str()); x.len + 
         ("t_loop_ok_res_proj", "accepted"),
         ("t_loop_ok_res_proj_empty", "accepted"),
         ("t_block_escape", "view_escapes"),
-        ("t_nl_mv_mk_slice", "view_escapes"),
+        ("t_nl_mv_mk_slice", "accepted"),
         ("t_loop_mv_mk_slice", "view_escapes"),
+        // A bare slice is lent as a view, accepted while its source outlives `dst`.
         // Bare-slice companions: LONG_STR is VInfo.Const (spilled like make_long_str()), so loop probes hit live_view before check_call.
-        ("t_nl_mv_long_v", "view_escapes"),
+        ("t_nl_mv_long_v", "accepted"),
         ("t_loop_mv_long_v", "live_view"),
         ("t_loop_mv_mk_slice_v", "live_view"),
         ("t_loop_catch_err_ok", "accepted"),
@@ -838,8 +839,8 @@ fn t_ok_42(mut dst: view str) -> u64 { let x = slice_owned(make_str()); x.len + 
         ("t_nl_mv_param", "accepted"),
         ("t_loop_mv_lit", "accepted"),
         ("t_loop_mv_param", "accepted"),
-        ("t_nl_mv_slice", "view_escapes"),
-        ("t_loop_mv_slice", "view_escapes"),
+        ("t_nl_mv_slice", "accepted"),
+        ("t_loop_mv_slice", "accepted"),
         ("t_nl_mv_long", "accepted"),
         ("t_loop_mv_long", "view_escapes"),
         ("t_nl_mv_dead", "accepted"),
@@ -1011,7 +1012,8 @@ fn k_lp_reset(s: str) -> u64 { let dst: view str = ""; for _ in 0u64..3u64 { let
     let hp_ret = batch_body(items, "stash_cl_r")?
     let hp_view = batch_body(items, "stash_cl_v")?
     let bad = ""
-    for nm in ["k_nl_mk", "k_nl_lg", "k_nl_lit", "k_nl_par", "k_nl_dead", "k_nl_over", "k_lp_lit", "k_lp_par", "k_lp_reset"] {
+    // The `_v` ones lend a bare slice as a view, and its source outlives `dst`.
+    for nm in ["k_nl_mk", "k_nl_lg", "k_nl_lit", "k_nl_par", "k_nl_dead", "k_nl_over", "k_lp_lit", "k_lp_par", "k_lp_reset", "k_nl_sl_v", "k_nl_mk_sl_v", "k_nl_lg_v", "k_lp_sl_v"] {
         let got = temp_drop_rewrite_local_closure(hp_unit, batch_body(items, nm)?)
         if got != "accepted" { bad = "${bad}${nm}=${got}(want accepted); " }
     }
@@ -1023,7 +1025,7 @@ fn k_lp_reset(s: str) -> u64 { let dst: view str = ""; for _ in 0u64..3u64 { let
         let got = temp_drop_rewrite_local_closure(hp_ret, batch_body(items, nm)?)
         if got != "accepted" { bad = "${bad}${nm}=${got}(want accepted); " }
     }
-    for nm in ["k_nl_sl", "k_nl_mk_sl", "k_lp_mk", "k_lp_sl", "k_lp_lg", "k_nl_sl_v", "k_nl_mk_sl_v", "k_nl_lg_v", "k_lp_sl_v"] {
+    for nm in ["k_nl_sl", "k_nl_mk_sl", "k_lp_mk", "k_lp_sl", "k_lp_lg"] {
         let got = temp_drop_rewrite_local_closure(hp_unit, batch_body(items, nm)?)
         if got != "view_escapes" { bad = "${bad}${nm}=${got}(want view_escapes); " }
     }
