@@ -1,0 +1,88 @@
+/// The page: components, a hook of its own, and `react-select` from npm.
+namespace todos
+
+/// What `react-select` shows and gives back.
+@derive(Copy)
+pub struct Choice { value: model.Filter, label: js.Text }
+pub struct SelectProps {
+    aria_label: str = js.unset()
+    options: Vec<Choice>
+    value: Choice
+    is_searchable: bool = js.unset()
+    on_change: js.Fn<fn(Choice) -> ()>
+}
+/// `<Select>`, the default export of `react-select`. One line binds a component.
+pub fn select(mut u: react.Ui, props: SelectProps) { react.component("react-select", "default") }
+
+priv fn choice(f: model.Filter) -> Choice {
+    Choice { value: f, label: js.Text.of(match f { .All => "All", .Active => "To do", .Done => "Done" }) }
+}
+
+/// A hook is a function named `use_..` that needs `react.Render`.
+priv fn use_title(text: str) needs { react.Render } {
+    react.use_effect { => js.set_title(text) }
+}
+
+pub struct RowProps { todo: model.Todo, on_toggle: js.Fn<fn() -> ()> }
+
+pub fn row(p: RowProps) -> react.Element needs { react.Render } {
+    let (hot, set_hot) = react.use_value(false)
+    react.html { u =>
+        u.li(class_name: if p.todo.done { "row done" } else { "row" }) { u =>
+            u.label { u =>
+                u.input(r#type: "checkbox", checked: p.todo.done, on_change: react.on { _ => p.on_toggle.call() })
+                u.span(p.todo.title)
+            }
+            u.button(if hot { "★" } else { "☆" }, class_name: "star", aria_label: "Star ${p.todo.title}", on_click: react.on { _ => set_hot.to(!hot) })
+        }
+    }
+}
+
+/// A helper that writes children needs no component of its own.
+priv fn footer(mut u: react.Ui, todos: Vec<model.Todo>, set_todos: react.Set<Vec<model.Todo>>) {
+    u.footer { u =>
+        u.strong(model.summary(todos))
+        if model.left(todos) < todos.len() {
+            u.button("Clear done", on_click: react.on { _ => set_todos.update { ts => model.clear_done(ts) } })
+        }
+    }
+}
+
+pub fn app() -> react.Element needs { react.Render } {
+    let (todos, set_todos) = react.use_state(model.add(model.add([], "Write a compiler"), "Render a list"))
+    let (draft, set_draft) = react.use_state("")
+    let (filter, set_filter) = react.use_value(model.Filter.All)
+    use_title(model.summary(todos))
+    react.html { u =>
+        u.main_area { u =>
+            u.h1("Todos in Blood")
+            u.form(on_submit: react.on { e =>
+                e.prevent_default()
+                set_todos.to(model.add(todos, draft))
+                set_draft.to("")
+            }) { u =>
+                u.input(value: draft.to_owned(), placeholder: "What next?", aria_label: "New todo", on_change: react.on { e => set_draft.to(e.value()) })
+                u.button("Add", disabled: draft.trim().is_empty())
+            }
+            select(mut u,
+                aria_label: "Filter", is_searchable: false, value: choice(filter),
+                options: [choice(.All), choice(.Active), choice(.Done)],
+                on_change: js.on { c => set_filter.to(c.value) },
+            )
+            u.ul { u =>
+                for t in todos.view_of() {
+                    if filter.keeps(t) {
+                        u.show(row, RowProps { todo: t.clone(), on_toggle: js.on_done { => set_todos.update { ts => model.toggle(ts, t.id) } } }, "${t.id}")
+                    }
+                }
+            }
+            footer(mut u, todos, set_todos)
+        }
+    }
+}
+
+/// Starts the page in the element with this id. The web page calls it.
+pub fn start(id: str) {
+    let .Some(at) = js.node_by_id(id) else { return }
+    provide { react.Mount } { react.create_root(at).render(react.html { u => u.mount(app) }) }
+}

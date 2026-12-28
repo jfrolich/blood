@@ -1,0 +1,7 @@
+namespace app.lent
+
+/// The highest score.
+pub fn best(scores: Vec<u32>) -> u32 {
+    scores.sort()
+    scores[scores.len() - 1]
+}

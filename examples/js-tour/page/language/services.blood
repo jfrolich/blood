@@ -1,0 +1,18 @@
+namespace tour.language.services
+
+/// What the time is, for whoever asks.
+pub service Clock { fn hour() -> u32 }
+
+/// The clock of the machine this runs on.
+pub layer Real: Clock { fn hour() -> u32 { hour_now() } }
+priv fn hour_now() -> u32 { js.expr("new Date().getHours()") }
+/// A clock that stands still, for a test.
+pub layer Fixed(at: u32): Clock { fn hour() -> u32 { at } }
+
+pub fn greeting(name: str) -> str needs { Clock } {
+    let hour = Clock.hour()
+    if hour < 12 { "Good morning, $name." } else { "Good day, $name." }
+}
+
+pub fn now(name: str) -> str { provide { Real } { greeting(name) } }
+pub fn at_nine(name: str) -> str { provide { Fixed(9) } { greeting(name) } }

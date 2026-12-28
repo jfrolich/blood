@@ -1,0 +1,188 @@
+/// The page itself.
+namespace tour
+
+priv fn drop() -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.svg(class_name: "drop", view_box: "354 297.48 316 450.54", aria_hidden: true) { u =>
+            u.path(d: "M 494.75 307.37 A 20.0 20.0 0 0 1 529.25 307.37 L 648.24 509.99 A 158.0 158.0 0 1 1 375.76 509.99 Z", fill: "currentColor")
+        }
+    }
+}
+
+priv fn hero() -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.header(class_name: "hero") { u =>
+            u.a_with(class_name: "lockup", href: "https://blood-lang.org", aria_label: "Blood") { u => u.mount(drop); u.span("BLOOD"); u.strong("JAVASCRIPT", class_name: "stamp") }
+            u.h1("Blood compiles to JavaScript.")
+            u.p_with(class_name: "lead") { u =>
+                tour.parts.prose(mut u, "`blood build --emit js` turns the language that makes native programs into plain ES modules, with types and source maps. Unhandled failures, forgotten cases and changed arguments *don't build*. It covers libraries, servers, command-line programs and React.")
+            }
+            u.p_with(class_name: "early") { u =>
+                u.span("Early work.", class_name: "red")
+                u.text(" It isn't in a Blood release yet. This page and its server are written in it: ${blood_lines()} lines.")
+            }
+        }
+    }
+}
+/// The lines of Blood behind this page, without the broken ones.
+priv fn blood_lines() -> u64 {
+    let n: u64 = 0
+    for (path, text) in tour.code.all() { if path.ends_with(".blood") && !path.starts_with("broken/") { n += text.trim_end().split("\n").len() } }
+    n
+}
+
+pub struct TableProps { label: str, head: Vec<str>, rows: Vec<Vec<str>> }
+priv fn table(p: TableProps) -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.div(class_name: "scroll", tab_index: 0, role: "region", aria_label: p.label.clone()) { u =>
+            u.table { u =>
+                u.thead { u => u.tr { u => for h in p.head { u.th(key: h.clone(), scope: "col") { u => u.text(h) } } } }
+                u.tbody { u =>
+                    for r in p.rows {
+                        u.tr(key: r[0].clone()) { u =>
+                            for i in 0..r.len() {
+                                if i == 0 { u.th(key: "$i", scope: "row") { u => tour.parts.prose(mut u, r[i]) } } else { u.td(key: "$i") { u => tour.parts.prose(mut u, r[i]) } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn typed() -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.div(class_name: "pair") { u =>
+            u.figure { u => u.figcaption("enums.d.ts"); u.show(tour.code.code, tour.code.CodeProps { lang: .Js, label: "Types of enums", text: tour.code.file("language/enums.d.ts") }) }
+            u.figure { u => u.figcaption("failures.d.ts"); u.show(tour.code.code, tour.code.CodeProps { lang: .Js, label: "Types of failures", text: tour.code.file("language/failures.d.ts") }) }
+        }
+        u.figure { u => u.figcaption("caller.ts"); u.show(tour.code.code, tour.code.CodeProps { lang: .Js, label: "TypeScript that calls both", text: tour.code.file("caller.ts") }) }
+    }
+}
+
+priv fn hosts() -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.show(table, TableProps { label: "Where it runs", head: ["", "what ran there"], rows: [
+            ["browsers", "this page, tested in Chromium"]
+            ["Node 26", "the program above, npm packages, and React rendering to HTML"]
+            ["Bun", "the same program"]
+            ["Cloudflare Workers", "the server that answers this page"]
+            ["Next.js 16", "an async server page, a layout and a client button"]
+            ["Vite", "bundles this page; an edit shows after 1.3 seconds"]
+        ] })
+    }
+}
+
+priv fn libraries() -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.show(tour.code.code, tour.code.CodeProps { lang: .Blood, label: "Bindings", text: "/// A component, a hook and a client from npm.\npub fn select(mut u: react.Ui, p: SelectProps) { react.component(\"react-select\", \"default\") }\npub fn use_params() -> js.Record<str> needs { react.Hooks } { js.import(\"react-router\", \"useParams\") }\npub fn client() -> Client { js.once { => new_client() } }" })
+        u.show(table, TableProps { label: "What was tested", head: ["", "tested in a browser"], rows: [
+            ["libraries", "React Hook Form, Radix, React Query, TanStack Virtual, React Router, Zustand, Recharts, Motion, `react-error-boundary`, `react-select`"]
+            ["React Compiler 1.0", "accepts the output, so it can add the memoization"]
+            ["hot reload in Vite", "components keep their state after an edit"]
+        ] })
+    }
+}
+
+priv fn compared() -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.show(table, TableProps { label: "Comparison", head: ["", "TypeScript", "Blood"], rows: [
+            ["what a call can fail with", "not in its type", "*in its type*"]
+            ["a forgotten case", "often found, always with a `never` check", "*doesn't build*"]
+            ["integers", "`number`", "*up to 64 bits, stops on overflow*"]
+            ["a callback that reads a changed variable", "a lint rule can report it", "*doesn't build*"]
+            ["one service in the page, in Wasm or on a native server", "JavaScript only", "*yes*"]
+            ["a hook in a condition", "a lint rule reports it", "*doesn't build*"]
+            ["effect dependencies", "by hand, with a lint rule", "*written by the build*"]
+            ["npm packages", "*most have types*", "need bindings, by hand or generated"]
+            ["build after an edit", "*under a second* with esbuild, without type checks", "*0.1 s*, types checked"]
+            ["ready to use", "*yes*", "not released"]
+        ] })
+        u.p_with(class_name: "foot") { u => tour.parts.prose(mut u, "Build times are for the same small React app, after a one-line edit, with a release build of the Blood compiler.") }
+    }
+}
+
+priv fn limits() -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.show(table, TableProps { label: "Limits", head: ["limit", "instead"], rows: [
+            ["C code, arenas, sockets and terminals", "bind what Node or the browser has"]
+            ["types computed from other types, as in tRPC and Zod", "write the type by hand"]
+            ["decorators and classes", "write those in JavaScript and bind them"]
+            ["Wasm off the main thread", "keep long calls on the server"]
+        ] })
+    }
+}
+
+priv fn start_here() -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.show(tour.code.code, tour.code.CodeProps { lang: .Blood, label: "Commands", text: "// ES modules, their types and source maps, in the folder out\nblood build app --emit js -o out\n\n// again after each change\nblood build app --emit js -o out --watch" })
+        u.p_with { u => tour.parts.prose(mut u, "The command is written and tested, but it isn't in Blood 0.0.19, the latest release. Until it is, this page is the demo.") }
+    }
+}
+
+pub fn page() -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.main_area { u =>
+            u.mount(hero)
+            u.section(id: "language", aria_label: "The language") { u =>
+                u.show(tour.explorer.explorer, tour.explorer.ExplorerProps { label: "The language", examples: tour.explorer.LANGUAGE.to_vec(), ends: "js" })
+            }
+            u.show(tour.parts.band, tour.parts.BandProps { id: "mistakes", title: "What doesn't build", body: react.html { u => u.show(tour.mistakes.mistakes, tour.mistakes.MistakesProps { mistakes: tour.mistakes.LANGUAGE.to_vec() }) }, notes: [
+                "The checks are those of native Blood: types, ownership, and what a function can fail with."
+                "Each message is the compiler's own."
+            ] })
+            u.show(tour.parts.band, tour.parts.BandProps { id: "typed", title: "Called from TypeScript", body: react.html { u => u.mount(typed) }, notes: [
+                "Every module comes with a `.d.ts` file, so you can start with one module in a project you have."
+                "A module imports a small runtime when it needs one. A bundler keeps only the parts you use."
+            ] })
+            u.show(tour.parts.band, tour.parts.BandProps { id: "hosts", title: "Where it runs", body: react.html { u => u.mount(hosts) }, notes: [
+                "The output is standard JavaScript modules, so it runs where those run."
+            ] })
+            u.show(tour.parts.band, tour.parts.BandProps { id: "waiting", title: "Waiting", body: react.html { u => u.mount(tour.wait.waiting) }, notes: [
+                "`all`, `race` and `with_timeout` are part of the language."
+                "Work nobody needs is *stopped*, request included, so an old answer never replaces a new one."
+            ] })
+            u.show(tour.parts.band, tour.parts.BandProps { id: "places", title: "JavaScript, Wasm, server", body: react.html { u => u.mount(tour.places.places) }, notes: [
+                "One typed service, compiled to JavaScript, to Wasm and for the server. The code that calls it doesn't know where it runs."
+                "A crash in Wasm or on the server arrives as an error to handle."
+            ] })
+            u.section(id: "react", class_name: "chapter", aria_labelledby: "react-title") { u =>
+                u.h2("React", id: "react-title")
+                u.p_with(class_name: "lead") { u => tour.parts.prose(mut u, "One thing to build with it. `pkg/react` binds React the way you would bind any library, and the build prints JSX. A Blood component is an ordinary function component, so existing apps can use one and it can use theirs.") }
+                u.show(tour.explorer.explorer, tour.explorer.ExplorerProps { label: "React", examples: tour.explorer.REACT.to_vec(), ends: "jsx" })
+            }
+            u.show(tour.parts.band, tour.parts.BandProps { id: "rules", title: "The rules of React", body: react.html { u => u.show(tour.mistakes.mistakes, tour.mistakes.MistakesProps { mistakes: tour.mistakes.REACT.to_vec() }) }, notes: [
+                "React publishes nine rules for components and hooks. Code that breaks one *doesn't build*, also when a helper breaks it."
+                "React's linter also warns about state set at once in an effect, which is sometimes right, and about libraries React Compiler skips. Blood leaves those two to the linter."
+            ] })
+            u.show(tour.parts.band, tour.parts.BandProps { id: "renders", title: "One change, one render", body: react.html { u => u.mount(tour.grid.grid) }, notes: [
+                "`.clone()` copies nothing until you write, and then only the part you wrote."
+                "So `React.memo` and React Compiler see that the other cells are the same objects."
+            ] })
+            u.show(tour.parts.band, tour.parts.BandProps { id: "npm", title: "React libraries", body: react.html { u => u.mount(libraries) }, notes: [
+                "Components pass real callbacks and elements both ways."
+                "`js.bind` writes bindings from a package's TypeScript types."
+            ] })
+            u.show(tour.parts.band, tour.parts.BandProps { id: "compared", title: "Next to TypeScript", body: react.html { u => u.mount(compared) }, notes: ["A red line marks the better one."] })
+            u.show(tour.parts.band, tour.parts.BandProps { id: "limits", title: "Not yet", body: react.html { u => u.mount(limits) }, notes: ["When the build can't translate something, it names the line and writes nothing."] })
+            u.show(tour.parts.band, tour.parts.BandProps { id: "start", title: "How it runs", body: react.html { u => u.mount(start_here) }, notes: ["One command. Run the output as it is, or give it to your usual bundler."] })
+            u.footer { u =>
+                u.a("blood-lang.org", href: "https://blood-lang.org")
+                u.a("Blood on GitHub", href: "https://github.com/anomalyco/blood")
+                u.span_with { u =>
+                    u.text("Set in ")
+                    u.a("OpenMono", href: "./OpenMono-OFL.txt")
+                    u.text(" and ")
+                    u.a("Anton", href: "./anton-OFL.txt")
+                }
+            }
+        }
+    }
+}
+
+/// Takes over the HTML in the element with this id. `web/src/main.js` calls it.
+pub fn start(id: str) {
+    let .Some(at) = js.node_by_id(id) else { return }
+    provide { react.Mount } { let _ = react.hydrate_root(at, react.html { u => u.strict { u => u.mount(page) } }) }
+}

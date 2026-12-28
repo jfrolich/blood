@@ -1,0 +1,12 @@
+namespace tour.language.bindings
+
+/// A function from npm.
+priv fn kebab(text: str) -> str { js.import("change-case", "kebabCase", pure: true) }
+/// Something every JavaScript engine has.
+priv fn grouped(n: u64) -> str { js.expr("#0.toLocaleString('en')", pure: true) }
+
+pub struct Post { path: str, size: str }
+
+pub fn post(title: str) -> Post {
+    Post { path: "/posts/${kebab(title)}", size: "${grouped(title.len())} bytes" }
+}

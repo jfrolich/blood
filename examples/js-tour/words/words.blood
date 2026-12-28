@@ -1,0 +1,43 @@
+/// Counts words. The page, the Wasm module and the server all use this one definition.
+namespace tour_words
+
+@derive(std.Json, Eq, Show)
+pub struct Hit { word: str, count: u32 }
+@derive(std.Json, Eq, Show)
+pub struct NoWords { looked_at: u64 }
+
+@derive(remote.Api)
+pub service Words {
+    /// The most used words of a text, in lower case.
+    fn top(text: str, limit: u32) -> Vec<Hit> fails { NoWords, remote.Error }
+    /// Stops on purpose, to show what the caller sees of it.
+    fn crash() fails { remote.Error }
+}
+
+/// Counts where it is called.
+pub layer Here: Words {
+    fn top(text: str, limit: u32) -> Vec<Hit> fails { NoWords, remote.Error } {
+        let hits: Vec<Hit> = []
+        let at = Map.new<str, u64>()
+        let start: u64 = 0
+        for i in 0..text.len() + 1 {
+            if i < text.len() && in_word(text.byte(i)) { continue }
+            if i > start {
+                let word = text[start..i].clone().ascii_lower_str()
+                if at.lookup(word) is .Some(k) { hits[k].count += 1 } else {
+                    at.insert(word.clone(), hits.len())
+                    hits.push(Hit { word, count: 1 })
+                }
+            }
+            start = i + 1
+        }
+        if hits.len() == 0 { fail NoWords { looked_at: text.len() } }
+        hits.sort_by({ a, b => if a.count == b.count { a.word.cmp(b.word) } else { b.count.cmp(a.count) } })
+        hits.truncate(limit.to_u64())
+        hits
+    }
+    fn crash() fails { remote.Error } { assert false }
+}
+
+/// Letters, digits, apostrophes and every byte of a character outside ASCII.
+priv fn in_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '\'' || b >= 0x80 }

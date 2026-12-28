@@ -1,0 +1,20 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "refuse": "node refuse.js",
+    "dev": "vite",
+    "build": "vite build && vite build --ssr src/html.js --outDir target/node && node prerender.js",
+    "serve": "wrangler dev"
+  },
+  "dependencies": {
+    "change-case": "5.4.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-select": "5.10.2"
+  },
+  "devDependencies": {
+    "vite": "8.4.6",
+    "wrangler": "4"
+  }
+}

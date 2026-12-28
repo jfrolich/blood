@@ -1,0 +1,31 @@
+/// The server of this page. `web/worker.js` hands it each request.
+namespace tour.api
+
+pub struct Asked { method: str, path: str, ms: u32, body: str }
+pub struct Answer { status: u32 = 200, kind: str = "application/json", body: str }
+pub struct Planet { name: str, year: u32 }
+
+priv fn planet(id: str) -> Option<Planet> {
+    let (name, year): (str, u32) = match id {
+        "1" => ("Mercury", 88), "2" => ("Venus", 225), "3" => ("Earth", 365), "4" => ("Mars", 687)
+        "5" => ("Jupiter", 4333), "6" => ("Saturn", 10759), "7" => ("Uranus", 30687), "8" => ("Neptune", 60190)
+        _ => return .None
+    }
+    .Some(Planet { name, year })
+}
+
+pub fn handle(q: Asked) -> Answer needs { std.tasks.Tasks } {
+    if q.path == "/rpc" && q.method == "POST" {
+        return provide { tour_words.Here } { Answer { body: tour_words.Words.answer(q.body) } }
+    }
+    pause(if q.ms < 5000 { q.ms } else { 5000 })
+    if q.path == "/api/greet" && q.method == "POST" {
+        let name = q.body.trim()
+        return Answer { kind: "text/plain; charset=utf-8", body: if name.is_empty() { "Who are you?" } else { "Welcome, $name." } }
+    }
+    if q.path.starts_with("/api/planet/") {
+        if planet(q.path["/api/planet/".len()..q.path.len()]) is .Some(p) { return Answer { body: js.to_json(p) } }
+    }
+    Answer { status: 404, kind: "text/plain; charset=utf-8", body: "Nothing here." }
+}
+priv fn pause(ms: u32) needs { std.tasks.Tasks } { js.expr("new Promise((done) => setTimeout(done, #0))", wait: true) }

@@ -30,7 +30,11 @@ its own build steps.
 | [`easyracer/`](easyracer/README.md) | All 15 [EasyRacer](https://github.com/jamesward/easyracer) structured-concurrency scenarios on `std.tasks.PoolTasks` and `pkg/http` |
 | [`llm-gateway/`](llm-gateway/README.md) | Streaming LLM reverse proxy on `pkg/http` with a 1,024-stream loopback self-test |
 
-CI does not build this folder. Use the steps in each README to try it.
+CI does not build these. Use the steps in each README to try one.
+
+[`react-todos/`](react-todos/README.md) is a React app in Blood, compiled to JSX, with `react-select` from
+npm. [`js-tour/`](js-tour/README.md) is a website about compiling Blood to
+JavaScript, written in Blood. Both are members of the root `workspace.blood`, because they use packages from `pkg/`.
 
 ## Everyday API benchmark apps
 

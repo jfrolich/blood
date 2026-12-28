@@ -1,0 +1,15 @@
+namespace tour.idioms.form
+
+pub fn sign_up() -> react.Element needs { react.Render } {
+    let (said, join, busy) = react.use_action_state({ _: str, form: react.FormData =>
+        let name = form.text("name") ?? ""
+        try { js.send("/api/greet", js.Request { method: "POST", body: name })?.text()? } catch { js.Error { message, .. } => message }
+    }, "")
+    react.html { u =>
+        u.form(action: join) { u =>
+            u.input(name: "name", placeholder: "Your name", aria_label: "Your name")
+            u.button("Join", disabled: busy)
+        }
+        u.p(if busy { "Sending..." } else { said.to_owned() })
+    }
+}

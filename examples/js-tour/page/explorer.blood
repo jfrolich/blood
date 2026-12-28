@@ -1,0 +1,106 @@
+/// Examples: each one running, its source, and the JavaScript the build made of it.
+namespace tour.explorer
+
+/// `file` is the path of the source without `.blood`.
+pub struct Example { name: str, file: str, note: str }
+
+pub const LANGUAGE: [Example; 10] = [
+    Example { name: "functions", file: "language/functions", note: "Structs are plain objects and functions are plain functions. Blood knows that `price` is a whole number, so the total stops when it no longer fits." }
+    Example { name: "enums", file: "language/enums", note: "A case is an object with a tag, or just its name when it holds nothing. `match` becomes `if`, and has to cover every case." }
+    Example { name: "failures", file: "language/failures", note: "A function says what it can fail with, and its caller has to handle that or pass it on. In JavaScript a failure is an `Error` with the value in it." }
+    Example { name: "numbers", file: "language/numbers", note: "Integers go up to 64 bits. They are ordinary numbers until 2^53 and a `bigint` after that. Move to 41: the result doesn't fit in 64 bits, so the call stops." }
+    Example { name: "copies", file: "language/copies", note: "`.clone()` costs nothing until something changes, and then copies only the parts on the way there. The rest stays the same object." }
+    Example { name: "traits", file: "language/generics", note: "One generic function for every type with a place. What the type can do arrives as an extra argument, `placed`." }
+    Example { name: "services", file: "language/services", note: "A function that needs the clock says so and gets it as an argument. A test gives it another clock, without mocking a module." }
+    Example { name: "async", file: "language/waiting", note: "Blood has no `await`. The build knows which calls wait and prints `async` and `await` there. If one request fails, `all` stops the other." }
+    Example { name: "npm", file: "language/bindings", note: "One line binds a function from npm, or a piece of JavaScript. The rest of the code sees its Blood type." }
+    Example { name: "programs", file: "language/program", note: "The same source also builds to a native binary. `run.js` calls its `main`, and this is what Node printed when this page was built." }
+]
+
+pub const REACT: [Example; 11] = [
+    Example { name: "state", file: "idioms/state", note: "A function from props to an element is a component. `if` becomes `&&`, and a sum that doesn't fit its type stops instead of going wrong." }
+    Example { name: "effects", file: "idioms/effect", note: "The build writes the dependency list `[bpm, setBeat]` from what the block reads, so nobody forgets one." }
+    Example { name: "lists", file: "idioms/list", note: "`for` becomes `map`. `toggled` copies only the task it changes, so `React.memo` and React Compiler can skip the others." }
+    Example { name: "reducers", file: "idioms/reducer", note: "`match` has to cover every case, and a lamp that is off has no level to read." }
+    Example { name: "forms", file: "idioms/form", note: "The action waits for this page's server. Blood has no `await`: the build prints `async` and `await` where they belong." }
+    Example { name: "context", file: "idioms/context", note: "`js.once` makes a value when its module loads, here a context." }
+    Example { name: "refs", file: "idioms/refs", note: "A ref may be empty, so reading one asks whether it is there. Reading one while rendering doesn't build." }
+    Example { name: "suspense", file: "idioms/suspense", note: "The first click asks the server. React shows the fallback until the promise has its value." }
+    Example { name: "union props", file: "idioms/union", note: "`js.Untagged` prints `.Px(180.0)` as a plain `180`, which is how libraries and TypeScript expect it." }
+    Example { name: "npm", file: "idioms/npm", note: "One line binds `react-select`. Its props are a Blood struct, so a misspelled one doesn't build." }
+    Example { name: "server", file: "idioms/server", note: "A server component for Next.js. It runs on a server only, so it has nothing to show in this page." }
+]
+
+pub struct DemoProps { file: str }
+priv fn demo(p: DemoProps) -> react.Element needs { react.Render } {
+    react.html { u =>
+        match p.file {
+            "language/functions" => u.mount(tour.runs.bill)
+            "language/enums" => u.mount(tour.runs.shape)
+            "language/failures" => u.mount(tour.runs.sum)
+            "language/numbers" => u.mount(tour.runs.power)
+            "language/copies" => u.mount(tour.runs.seats)
+            "language/generics" => u.mount(tour.runs.near)
+            "language/services" => u.mount(tour.runs.greet)
+            "language/waiting" => u.mount(tour.runs.years)
+            "language/bindings" => u.mount(tour.runs.title)
+            "language/program" => u.mount(tour.runs.program)
+            "idioms/state" => u.show(tour.idioms.state.counter, tour.idioms.state.CounterProps { start: 7, label: "Clicks" })
+            "idioms/effect" => u.mount(tour.idioms.effect.metronome)
+            "idioms/list" => u.mount(tour.idioms.list.tasks)
+            "idioms/reducer" => u.mount(tour.idioms.reducer.lamp)
+            "idioms/form" => u.mount(tour.idioms.form.sign_up)
+            "idioms/context" => u.mount(tour.idioms.context.palette)
+            "idioms/refs" => u.mount(tour.idioms.refs.finder)
+            "idioms/suspense" => u.mount(tour.idioms.suspense.planets)
+            "idioms/union" => u.mount(tour.idioms.union.bars)
+            "idioms/npm" => u.mount(tour.idioms.npm.picker)
+            _ => u.p("A page like this one ran in a Next.js 16 app.")
+        }
+    }
+}
+
+/// `ends` is how the modules the examples became end: `js`, or `jsx` when they hold elements.
+pub struct ExplorerProps { label: str, examples: Vec<Example>, ends: str }
+
+pub fn explorer(p: ExplorerProps) -> react.Element needs { react.Render } {
+    let (at, set_at) = react.use_value(0u64)
+    let (blood_line, set_blood_line) = react.use_value(0u64)
+    let (js_line, set_js_line) = react.use_value(0u64)
+    let i = p.examples[at]
+    let name = i.file[(std.text.find(i.file, "/") ?? 0) + 1..i.file.len()].clone()
+    let blood = tour.code.file("${i.file}.blood")
+    let js_ = shown(tour.code.file("${i.file}.${p.ends}"))
+    let map = tour.code.file("${i.file}.${p.ends}.map")
+    let links = react.use_memo { => tour.code.links(map) }
+    // The line someone points at, and every line on the other side that belongs to it.
+    let blood_lit: Vec<u64> = if blood_line > 0 { [blood_line] } else { [l.blood for l in links if l.js == js_line] }
+    let js_lit: Vec<u64> = if js_line > 0 { [js_line] } else { [l.js for l in links if l.blood == blood_line] }
+    react.html { u =>
+        u.show(tour.parts.tabs, tour.parts.TabsProps {
+            label: p.label.clone(), names: [e.name.clone() for e in p.examples], at,
+            on_pick: js.on { n => { set_at.to(n); set_blood_line.to(0); set_js_line.to(0) } }
+        })
+        u.div(class_name: "explorer") { u =>
+            u.div(class_name: "about") { u =>
+                u.div { u =>
+                    u.p_with { u => tour.parts.prose(mut u, i.note) }
+                    u.p("Point at a line to see what it became.", class_name: "hint")
+                }
+                u.div(class_name: "stage demo", key: i.file.clone()) { u => u.show(demo, DemoProps { file: i.file.clone() }) }
+            }
+            u.div(class_name: "pair", on_pointer_leave: react.on { _ => { set_blood_line.to(0); set_js_line.to(0) } }) { u =>
+                u.figure { u =>
+                    u.figcaption("$name.blood")
+                    u.show(tour.code.code, tour.code.CodeProps { text: blood.clone(), lang: .Blood, label: "Blood source", lit: blood_lit.clone(), on_point: js.on { n => { set_blood_line.to(n); set_js_line.to(0) } } })
+                }
+                u.figure { u =>
+                    u.figcaption("$name.${p.ends}")
+                    u.show(tour.code.code, tour.code.CodeProps { text: js_.clone(), lang: .Js, label: "JavaScript it becomes", lit: js_lit.clone(), on_point: js.on { n => { set_js_line.to(n); set_blood_line.to(0) } } })
+                }
+            }
+        }
+    }
+}
+/// The file without the line that names its source map.
+priv fn shown(text: str) -> str { text.split("\n//# sourceMappingURL")[0].clone() }

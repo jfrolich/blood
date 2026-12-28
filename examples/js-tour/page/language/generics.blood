@@ -1,0 +1,22 @@
+namespace tour.language.generics
+
+/// Something with a place on a map.
+pub trait Placed {
+    fn x(s: Self) -> f64
+    fn y(s: Self) -> f64
+    fn far(s: Self) -> f64 { (s.x() * s.x() + s.y() * s.y()).sqrt() }
+}
+
+pub struct Shop { name: str, east: f64, north: f64 }
+impl Placed for Shop {
+    fn x(s: Self) -> f64 { s.east }
+    fn y(s: Self) -> f64 { s.north }
+}
+
+/// The nearest of anything that has a place.
+pub fn nearest<T: Placed>(all: Vec<T>) -> Option<u64> {
+    if all.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1..all.len() { if all[i].far() < all[best].far() { best = i } }
+    .Some(best)
+}

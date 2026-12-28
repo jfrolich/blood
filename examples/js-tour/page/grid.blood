@@ -1,0 +1,65 @@
+/// A thousand cells, to see which ones React draws again.
+namespace tour.grid
+
+pub struct Cell { id: u32, hits: u32 }
+
+/// Copies nothing until `hits` is written, and then only that cell.
+priv fn touch(cells: Vec<Cell>, id: u32) -> Vec<Cell> {
+    let next = cells.clone()
+    for c in mut next { if c.id == id { c.hits += 1 } }
+    next
+}
+
+/// Makes every cell anew, as code does that copies all it is given.
+priv fn rebuild(cells: Vec<Cell>, id: u32) -> Vec<Cell> {
+    [Cell { id: c.id, hits: if c.id == id { c.hits + 1 } else { c.hits } } for c in cells]
+}
+
+// Which cells were drawn. A component may not act, and `pure: true` says these don't. That is a lie
+// this page needs, because counting renders is what it is for.
+priv fn drawn(id: u32) { js.expr("(globalThis.drawn ??= []).push(#0)", pure: true) }
+priv fn take_drawn() -> Vec<u32> { js.expr("((d) => { globalThis.drawn = []; return d; })(globalThis.drawn ?? [])") }
+priv fn flash(n: js.Node) { js.expr("#0.animate([{ background: '#dc1f3a' }, {}], { duration: 900, easing: 'ease-out' })") }
+
+pub struct SquareProps { cell: Cell, on_hit: js.Fn<fn(u32) -> ()> }
+pub fn square(p: SquareProps) -> react.Element needs { react.Render } {
+    drawn(p.cell.id)
+    react.html { u =>
+        u.button(if p.cell.hits == 0 { "" } else { "${p.cell.hits}" }, r#type: "button", tab_index: -1, id: "cell-${p.cell.id}",
+            aria_label: "Cell ${p.cell.id}", on_click: react.on { _ => p.on_hit.send(p.cell.id) })
+    }
+}
+/// `React.memo`: drawn again only when a prop is a different object.
+priv fn kept() -> react.Component<SquareProps> needs { react.Render } { js.once { => react.memo(square) } }
+
+pub fn grid() -> react.Element needs { react.Render } {
+    let (at, set_at) = react.use_value(0u64)
+    let (cells, set_cells) = react.use_state_from { => [Cell { id, hits: 0 } for id in 1..1001u32] }
+    let (count, set_count) = react.use_state<Option<u64>>(.None)
+    // Kept in a ref, so that another tab doesn't give every cell a new callback.
+    let mode = react.use_ref(0u64)
+    let hit = react.use_callback { id =>
+        let i = mode.get()
+        set_cells.update { all => if i == 0 { touch(all, id) } else { rebuild(all, id) } }
+    }
+    react.use_layout_effect { =>
+        let _ = cells.len()
+        let ids = take_drawn()
+        if ids.is_empty() || ids.len() == 1000 && count is .None && !cells.any({ c => c.hits > 0 }) { return }
+        for id in ids { if js.node_by_id("cell-$id") is .Some(n) { flash(n) } }
+        set_count.to(.Some(ids.len()))
+    }
+    react.html { u =>
+        u.show(tour.parts.tabs, tour.parts.TabsProps { label: "How the list changes", names: [".clone()", "Copy everything"], at, on_pick: js.on { i => { set_at.to(i); mode.set(i); set_count.to(.None) } } })
+        u.div(class_name: "stage") { u =>
+            u.div(class_name: "actions") { u =>
+                u.button("Change one", r#type: "button", on_click: react.on { _ => hit.send((js.random() * 1000.0).to_u32() + 1) })
+                u.p(match count.to_owned() { .None => "Or press a cell. There are 1,000, all in one list.", .Some(n) => if n == 1000 { "React drew all 1,000 cells again." } else { "React drew $n of 1,000 cells again." } }, class_name: "said", role: "status")
+            }
+            u.div(class_name: "grid") { u =>
+                for c in cells.view_of() { u.draw(kept(), SquareProps { cell: c.clone(), on_hit: hit }, "${c.id}") }
+            }
+        }
+        u.show(tour.parts.source, tour.parts.SourceProps { blood: [("grid.blood", if at == 0 { "fn touch(" } else { "fn rebuild(" })], js: [("grid.jsx", if at == 0 { "function touch(" } else { "function rebuild(" })] }, "$at")
+    }
+}

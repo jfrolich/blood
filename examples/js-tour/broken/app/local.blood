@@ -1,0 +1,8 @@
+namespace app.local
+
+pub fn counter() -> react.Element needs { react.Render } {
+    let count: u32 = 0
+    react.html { u =>
+        u.button("Add one", on_click: react.on { _ => count += 1 })
+    }
+}

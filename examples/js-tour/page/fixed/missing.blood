@@ -1,0 +1,14 @@
+namespace tour.fixed.missing
+
+pub enum Page { Loading, Failed { why: str }, Ready { names: Vec<str> } }
+pub struct ViewProps { page: Page }
+
+pub fn content(p: ViewProps) -> react.Element needs { react.Render } {
+    react.html { u =>
+        match p.page {
+            .Loading => u.p("Loading")
+            .Failed { why } => u.p("It failed: $why")
+            .Ready { names } => u.p(std.text.join(names, ", "))
+        }
+    }
+}

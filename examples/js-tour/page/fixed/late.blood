@@ -1,0 +1,11 @@
+namespace tour.fixed.late
+
+/// Counts down in the console, a second from now.
+pub fn count_down(from: u32) {
+    let left = from
+    while left > 0 {
+        let now = left
+        let _ = js.after(1000, { => js.log("$now") })
+        left -= 1
+    }
+}

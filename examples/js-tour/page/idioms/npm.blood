@@ -1,0 +1,28 @@
+namespace tour.idioms.npm
+
+@derive(Copy)
+pub struct Choice { value: u32, label: js.Text }
+pub struct SelectProps {
+    aria_label: str = js.unset()
+    class_name_prefix: str = js.unset()
+    options: Vec<Choice>
+    placeholder: str = js.unset()
+    on_change: js.Fn<fn(Choice) -> ()>
+}
+/// The whole binding: `<Select>` from react-select.
+pub fn select(mut u: react.Ui, props: SelectProps) { react.component("react-select", "default") }
+
+pub fn picker() -> react.Element needs { react.Render } {
+    let (moons, set_moons) = react.use_value(0u32)
+    react.html { u =>
+        select(mut u, aria_label: "Planet", class_name_prefix: "rs", placeholder: "Pick a planet",
+            options: [
+                Choice { value: 1, label: js.Text.of("Earth") },
+                Choice { value: 2, label: js.Text.of("Mars") },
+                Choice { value: 97, label: js.Text.of("Jupiter") },
+            ],
+            on_change: js.on { c => set_moons.to(c.value) },
+        )
+        u.p(if moons == 0 { "No planet yet." } else { "It has $moons moons." })
+    }
+}

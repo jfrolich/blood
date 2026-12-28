@@ -1,0 +1,19 @@
+/// A program for a terminal. There is no JavaScript in it.
+namespace tour.language.program
+
+priv fn longest(text: str) -> str {
+    let best = ""
+    for word in text.split_whitespace() {
+        if word.len() > best.len() { best = word.clone() }
+    }
+    best
+}
+
+priv fn run() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.sys.Stdio.read_all_bytes(1000000)?.to_str() ?? ""
+    std.sys.Stdio.write_out("The longest word is \"${longest(text)}\".\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { try { run()?; 0 } catch { std.sys.IoError { .. } => 1 } }
+}

@@ -1,0 +1,7 @@
+namespace app.impure
+
+priv fn greeting() -> str { if js.now() % 2.0 < 1.0 { "Hello" } else { "Hi" } }
+
+pub fn hello() -> react.Element needs { react.Render } {
+    react.html { u => u.p(greeting()) }
+}

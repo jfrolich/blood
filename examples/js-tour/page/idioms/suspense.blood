@@ -1,0 +1,27 @@
+namespace tour.idioms.suspense
+
+pub struct Planet { name: str, year: u32 }
+pub struct FactProps { planet: js.Promise<Planet> }
+
+priv fn load(id: u32) -> Planet needs { std.tasks.Tasks } {
+    try { js.fetch("/api/planet/$id")?.json()? } catch {
+        js.Error { message, .. } => Planet { name: message, year: 0 }
+    }
+}
+
+/// Reads the promise. React shows the fallback around it until then.
+pub fn fact(p: FactProps) -> react.Element needs { react.Render } {
+    let planet = react.use_promise(p.planet)
+    react.html { u => u.p("A year on ${planet.name} takes ${planet.year} days.") }
+}
+
+pub fn planets() -> react.Element needs { react.Render } {
+    let (asked, set_asked) = react.use_value<Option<js.Promise<Planet>>>(.None)
+    react.html { u =>
+        u.suspense(react.Fallback { fallback: react.html { u => u.p("Asking...") } }) { u =>
+            if asked is .Some(planet) { u.show(fact, FactProps { planet }) }
+        }
+        u.button("Mars", on_click: react.on { _ => set_asked.to(.Some(js.start { => load(4) })) })
+        u.button("Jupiter", on_click: react.on { _ => set_asked.to(.Some(js.start { => load(5) })) })
+    }
+}

@@ -1,0 +1,13 @@
+namespace tour.fixed.state
+
+pub fn names() -> react.Element needs { react.Render } {
+    let (names, set_names) = react.use_state<Vec<str>>(["Ada"])
+    react.html { u =>
+        u.p(std.text.join(names, ", "))
+        u.button("Add", on_click: react.on { _ =>
+            let next = names.to_owned()
+            next.push("Grace")
+            set_names.to(next)
+        })
+    }
+}

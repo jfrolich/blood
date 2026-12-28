@@ -1,0 +1,12 @@
+namespace tour.fixed.wait
+
+pub struct Planet { name: str }
+priv fn load() -> Planet needs { std.tasks.Tasks } {
+    try { js.fetch("/api/planet/3")?.json()? } catch { js.Error { .. } => Planet { name: "nobody" } }
+}
+
+pub fn hello() -> react.Element needs { react.Render } {
+    let (name, set_name) = react.use_state("...")
+    react.use_effect { => set_name.to(load().name.clone()) }
+    react.html { u => u.p("Hello, $name.") }
+}

@@ -1,0 +1,20 @@
+namespace tour.idioms.effect
+
+pub fn metronome() -> react.Element needs { react.Render } {
+    let (bpm, set_bpm) = react.use_value(90u32)
+    let (beat, set_beat) = react.use_value(0u32)
+
+    // The build writes the dependency list: `[bpm, setBeat]`.
+    react.use_effect_undo { =>
+        js.every(60_000 / bpm) { => set_beat.update { b => (b + 1) % 4 } }
+    }
+
+    react.html { u =>
+        u.p("$bpm beats a minute")
+        u.div(class_name: "beats", aria_hidden: true) { u =>
+            for i in 0..4u32 { u.i(if i == beat { "●" } else { "○" }, key: "$i") }
+        }
+        u.button("Slower", disabled: bpm <= 40, on_click: react.on { _ => set_bpm.to(bpm - 10) })
+        u.button("Faster", disabled: bpm >= 240, on_click: react.on { _ => set_bpm.to(bpm + 10) })
+    }
+}

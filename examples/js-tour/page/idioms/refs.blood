@@ -1,0 +1,11 @@
+namespace tour.idioms.refs
+
+pub fn finder() -> react.Element needs { react.Render } {
+    let field = react.use_node()
+    react.html { u =>
+        u.input(r#ref: field, placeholder: "Search", aria_label: "Search")
+        u.button("Focus the field", on_click: react.on { _ =>
+            if field.node() is .Some(n) { n.focus() }
+        })
+    }
+}

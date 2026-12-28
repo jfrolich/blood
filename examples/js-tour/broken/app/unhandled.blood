@@ -1,0 +1,11 @@
+namespace app.unhandled
+
+pub struct NotFound { id: u32 }
+
+priv fn price(id: u32) -> u32 fails { NotFound } {
+    if id == 1 { 250 } else { fail NotFound { id } }
+}
+
+pub fn label(id: u32) -> str {
+    "${price(id)?} cents"
+}

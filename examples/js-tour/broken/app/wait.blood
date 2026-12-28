@@ -1,0 +1,11 @@
+namespace app.wait
+
+pub struct Planet { name: str }
+priv fn load() -> Planet needs { std.tasks.Tasks } {
+    try { js.fetch("/api/planet/3")?.json()? } catch { js.Error { .. } => Planet { name: "nobody" } }
+}
+
+pub fn hello() -> react.Element needs { react.Render } {
+    let planet = load()
+    react.html { u => u.p("Hello, ${planet.name}.") }
+}

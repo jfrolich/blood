@@ -1,0 +1,6 @@
+/// A todo app in React, written in Blood and compiled with `blood build --emit js`.
+Package {
+    name: "todos"
+    src: "src"
+    deps: [Dep { name: "js" }, Dep { name: "react" }]
+}

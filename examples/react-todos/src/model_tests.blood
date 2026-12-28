@@ -1,0 +1,15 @@
+namespace todos.model
+
+test "add skips blank titles and takes the next free id" {
+    let one = add([], "  milk ")
+    assert one == [Todo { id: 1, title: "milk" }]
+    assert add(one, "  ") == one
+    assert add([Todo { id: 7, title: "a" }, Todo { id: 3, title: "b" }], "c")[2].id == 8
+}
+
+test "summary counts what is left" {
+    let two = add(add([], "a"), "b")
+    assert summary(two) == "2 items left"
+    assert summary(toggle(two, 1)) == "1 item left"
+    assert summary(clear_done(toggle(toggle(two, 1), 2))) == "All done"
+}

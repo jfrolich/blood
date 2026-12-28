@@ -1,0 +1,5 @@
+/// The page as HTML, written into the file at build time. It is apart from the page, so that the
+/// browser doesn't load React's server renderer.
+namespace tour.html
+
+pub fn html() -> str { provide { react.Mount } { react.render_to_string(react.html { u => u.strict { u => u.mount(tour.page) } }) } }

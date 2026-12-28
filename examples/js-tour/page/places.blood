@@ -1,0 +1,70 @@
+/// One service, provided by JavaScript, by a Wasm module and by a server.
+namespace tour.places
+
+/// The Wasm module, built from the same Blood by the same command.
+priv fn module() -> js.Module { js.wasm("tour_native.answer") }
+priv fn clock() -> f64 { js.expr("performance.now()") }
+
+@derive(Copy, Eq)
+pub enum Place { Here, Wasm, Server }
+
+/// `apart` when something stands between the page and the counting.
+pub struct CountProps { text: str, apart: bool }
+
+/// Doesn't know where the counting happens.
+pub fn count(p: CountProps) -> react.Element needs { react.Render, tour_words.Words } {
+    let (hits, set_hits) = react.use_state<Vec<tour_words.Hit>>([])
+    let (note, set_note) = react.use_state("")
+    react.use_effect { =>
+        let start = clock()
+        try {
+            let top = tour_words.Words.top(p.text, 6)?
+            set_note.to("${((clock() - start) * 10.0).round() / 10.0} ms")
+            set_hits.to(top)
+        } catch {
+            tour_words.NoWords { looked_at } => { set_hits.to([]); set_note.to("NoWords: $looked_at bytes, and no word in them") }
+            e => set_note.to("$e")
+        }
+    }
+    let crash = react.on { _ =>
+        try { tour_words.Words.crash()? } catch {
+            remote.Error.Unreachable { detail } => set_note.to("Caught Unreachable: $detail. The page goes on.")
+            e => set_note.to("Caught $e")
+        }
+    }
+    react.html { u =>
+        u.ol(class_name: "hits") { u =>
+            for h in hits.view_of() {
+                u.li(key: h.word.clone(), style: react.Style {}.with("--part", "${h.count * 100 / hits[0].count}%")) { u => u.span(h.word); u.span("${h.count}") }
+            }
+        }
+        u.div(class_name: "actions") { u =>
+            if p.apart { u.button("Crash it", r#type: "button", on_click: crash) }
+            u.p(note, class_name: "said", role: "status")
+        }
+    }
+}
+
+pub struct PlacedProps { place: Place, text: str }
+/// `count` says it needs `Words`. The layer around it decides where they are counted.
+pub fn placed(p: PlacedProps) -> react.Element needs { react.Render } {
+    let show = CountProps { text: p.text.clone(), apart: p.place != .Here }
+    match p.place {
+        .Here => provide { tour_words.Here } { react.html { u => u.show(count, show) } }
+        .Wasm => provide { remote.web.Wasm(module()), tour_words.Words.Wasm } { react.html { u => u.show(count, show) } }
+        .Server => provide { remote.web.Server("/rpc"), tour_words.Words.Remote } { react.html { u => u.show(count, show) } }
+    }
+}
+
+pub fn places() -> react.Element needs { react.Render } {
+    let (at, set_at) = react.use_value(0u64)
+    let (text, set_text) = react.use_state("the build checks both ends of the wire, so the page and the server agree on every type that crosses it")
+    react.html { u =>
+        u.show(tour.parts.tabs, tour.parts.TabsProps { label: "Where it runs", names: ["In JavaScript", "In Wasm", "On the server"], at, on_pick: js.on { i => set_at.to(i) } })
+        u.div(class_name: "stage") { u =>
+            u.textarea(aria_label: "Text to count", rows: 3, value: text.to_owned(), on_change: react.on { e => set_text.to(e.value()) })
+            u.show(placed, PlacedProps { place: match at { 0 => .Here, 1 => .Wasm, _ => .Server }, text: text.to_owned() }, "$at")
+        }
+        u.show(tour.parts.source, tour.parts.SourceProps { blood: [("words/words.blood", "pub service Words"), ("places.blood", "fn placed(")], js: [("places.jsx", "function Placed(")] })
+    }
+}

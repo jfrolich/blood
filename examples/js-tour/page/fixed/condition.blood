@@ -1,0 +1,11 @@
+namespace tour.fixed.condition
+
+pub struct NameProps { known: bool }
+
+pub fn name(p: NameProps) -> react.Element needs { react.Render } {
+    let (name, set_name) = react.use_state("")
+    if !p.known { return react.html { u => u.p("Who are you?") } }
+    react.html { u =>
+        u.input(value: name.to_owned(), on_change: react.on { e => set_name.to(e.value()) })
+    }
+}

@@ -1,0 +1,6 @@
+/// A tour of Blood's JavaScript backend, written in Blood and built with it.
+Package {
+    name: "tour"
+    src: "."
+    deps: [Dep { name: "js" }, Dep { name: "react" }, Dep { name: "remote" }, Dep { name: "remote.web" }, Dep { name: "tour_words" }]
+}

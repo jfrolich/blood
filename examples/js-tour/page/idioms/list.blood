@@ -1,0 +1,40 @@
+namespace tour.idioms.list
+
+pub struct Task { id: u32, title: str, done: bool }
+
+priv fn first() -> Vec<Task> {
+    [
+        Task { id: 1, title: "Write a compiler", done: true },
+        Task { id: 2, title: "Render a list", done: false },
+    ]
+}
+
+pub fn tasks() -> react.Element needs { react.Render } {
+    let (tasks, set_tasks) = react.use_state(first())
+    let (hide, set_hide) = react.use_value(false)
+    react.html { u =>
+        u.ul { u =>
+            for t in tasks.view_of() {
+                if hide && t.done { continue }
+                u.li(key: "${t.id}") { u =>
+                    u.label { u =>
+                        u.input(r#type: "checkbox", checked: t.done, on_change: react.on { _ =>
+                            set_tasks.update { all => toggled(all, t.id) }
+                        })
+                        u.text(t.title)
+                    }
+                }
+            }
+        }
+        u.button(if hide { "Show all" } else { "Hide done" }, on_click: react.on { _ =>
+            set_hide.to(!hide)
+        })
+    }
+}
+
+/// Changes one task. The others stay the objects they were.
+priv fn toggled(all: Vec<Task>, id: u32) -> Vec<Task> {
+    let next = all.clone()
+    for t in mut next { if t.id == id { t.done = !t.done } }
+    next
+}

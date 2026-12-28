@@ -1,0 +1,116 @@
+/// Requests drawn as they happen: at once, the first of two, with a limit, and only the latest.
+namespace tour.wait
+
+@derive(Copy, Eq)
+pub enum End { Running, Answered, Stopped }
+pub struct Lane { id: u64, name: str, from: f64, to: f64, end: End }
+pub struct Planet { name: str, year: u32 }
+
+priv fn clock() -> f64 { js.expr("performance.now()") }
+/// Calls `f` when the task it is in is stopped.
+priv fn on_stop(f: () -> ()) needs { std.tasks.Tasks } { js.expr("((signal, f) => { signal?.addEventListener('abort', f); })(#signal, #0)") }
+
+priv fn close(lanes: Vec<Lane>, id: u64, to: f64, end: End) -> Vec<Lane> {
+    let next = lanes.clone()
+    for l in mut next { if l.id == id && l.end == .Running { l.to = to; l.end = end } }
+    next
+}
+
+/// Asks this page's server for a planet, and draws a lane for the request.
+priv fn ask(lanes: react.Set<Vec<Lane>>, id: u64, ms: u32) -> Planet needs { std.tasks.Tasks } fails { js.Error } {
+    let from = clock()
+    let names = ["Mercury", "Venus", "Earth", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune"]
+    lanes.update { all =>
+        let next = all.clone()
+        next.push(Lane { id: from.to_u64() * 10 + id, name: names[id - 1].clone(), from, to: from, end: .Running })
+        next
+    }
+    on_stop { => lanes.update { all => close(all, from.to_u64() * 10 + id, clock(), .Stopped) } }
+    let planet: Planet = js.fetch("/api/planet/$id?ms=$ms")?.json()?
+    lanes.update { all => close(all, from.to_u64() * 10 + id, clock(), .Answered) }
+    planet
+}
+
+priv fn together(lanes: react.Set<Vec<Lane>>) -> str needs { std.tasks.Tasks } fails { js.Error } {
+    let (mars, jupiter) = all { ask(lanes, 4, 900)?, ask(lanes, 5, 1500)? }
+    "A year is ${mars.year} days on Mars, and ${jupiter.year} on Jupiter."
+}
+
+priv fn fastest(lanes: react.Set<Vec<Lane>>) -> str needs { std.tasks.Tasks } fails { js.Error } {
+    let planet = race { ask(lanes, 2, 1600)?, ask(lanes, 3, 700)?, ask(lanes, 6, 1200)? }
+    "${planet.name} answered first, so the others were stopped."
+}
+
+priv fn hurried(lanes: react.Set<Vec<Lane>>) -> str needs { std.tasks.Tasks } fails { js.Error } {
+    try { with_timeout(std.time.millis(1000)) { ask(lanes, 8, 2500)? }.name } catch {
+        std.tasks.Timeout => "Neptune took longer than a second, so its request was stopped."
+        _ => ?
+    }
+}
+
+/// Shows the planet someone picked last.
+priv fn use_latest(lanes: react.Set<Vec<Lane>>, id: u64, say: react.Set<str>) needs { react.Render } {
+    react.use_effect { =>
+        if id == 0 { return }
+        let name = try { ask(lanes, id, 1200)?.name.clone() } catch { js.Error { message, .. } => message }
+        say.to("The page shows $name.")
+    }
+}
+
+pub fn waiting() -> react.Element needs { react.Render } {
+    let (at, set_at) = react.use_value(0u64)
+    let (lanes, set_lanes) = react.use_state<Vec<Lane>>([])
+    let (said, set_said) = react.use_state("")
+    let (picked, set_picked) = react.use_value(0u64)
+    let (now, set_now) = react.use_value(0.0f64)
+    use_latest(set_lanes, picked, set_said)
+    let running = lanes.any { l => l.end == .Running }
+    react.use_effect_undo { => if running { js.every(16) { => set_now.to(clock()) } } else { js.on_done { => () } } }
+
+    let clear = js.on_done { => { set_lanes.to([]); set_said.to("") } }
+    let play = react.on { _ =>
+        clear.call()
+        let text = try { match at { 0 => together(set_lanes)?, 1 => fastest(set_lanes)?, _ => hurried(set_lanes)? } } catch { js.Error { message, .. } => message }
+        set_said.to(text)
+    }
+    let (blood, js_) = match at {
+        0 => ("fn together(", "function together("), 1 => ("fn fastest(", "function fastest("), 2 => ("fn hurried(", "function hurried(")
+        _ => ("fn use_latest(", "function useLatest(")
+    }
+    react.html { u =>
+        u.show(tour.parts.tabs, tour.parts.TabsProps { label: "Ways to wait", names: ["At once", "First of three", "Time limit", "Latest only"], at, on_pick: js.on { i => { clear.call(); set_picked.to(0); set_at.to(i) } } })
+        u.div(class_name: "stage") { u =>
+            u.div(class_name: "actions") { u =>
+                if at == 3 {
+                    u.span("Pick two, quickly:")
+                    for (id, name) in [(4u64, "Mars"), (6u64, "Saturn"), (7u64, "Uranus")] {
+                        u.button(name, key: name.clone(), r#type: "button", aria_pressed: picked == id, on_click: react.on { _ => set_picked.to(id) })
+                    }
+                } else { u.button("Run", r#type: "button", disabled: running, on_click: play) }
+            }
+            u.show(chart, ChartProps { lanes: lanes.to_owned(), now })
+            u.p(if said.is_empty() { if running { "Waiting" } else { "Each bar is a real request to this page's server." } } else { said.to_owned() }, class_name: "said", role: "status")
+        }
+        u.show(tour.parts.source, tour.parts.SourceProps { blood: [("wait.blood", blood.clone())], js: [("wait.jsx", js_.clone())] }, "$at")
+    }
+}
+
+pub struct ChartProps { lanes: Vec<Lane>, now: f64 }
+pub fn chart(p: ChartProps) -> react.Element needs { react.Render } {
+    let start = if p.lanes.is_empty() { 0.0 } else { p.lanes[0].from }
+    let last = start + 2000.0
+    for l in p.lanes { last = last.max(if l.end == .Running { p.now } else { l.to }) }
+    let unit = 100.0 / (last - start)
+    react.html { u =>
+        u.div(class_name: "lanes") { u =>
+            for l in p.lanes {
+                let to = if l.end == .Running { p.now.max(l.from) } else { l.to }
+                u.div(key: "${l.id}", class_name: match l.end { .Running => "lane", .Answered => "lane answered", .Stopped => "lane stopped" }) { u =>
+                    u.span(l.name)
+                    u.div(class_name: "track") { u => u.div(class_name: "bar", style: react.Style { margin_left: "${(l.from - start) * unit}%", width: "${(to - l.from) * unit}%" }) { _ => () } }
+                    u.span("${(to - l.from).to_u64()} ms${match l.end { .Stopped => ", stopped", _ => "" }}", class_name: "time")
+                }
+            }
+        }
+    }
+}

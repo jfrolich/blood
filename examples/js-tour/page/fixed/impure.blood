@@ -1,0 +1,9 @@
+namespace tour.fixed.impure
+
+priv fn greeting() -> str { if js.now() % 2.0 < 1.0 { "Hello" } else { "Hi" } }
+
+pub fn hello() -> react.Element needs { react.Render } {
+    let (text, set_text) = react.use_state("")
+    react.use_effect { => set_text.to(greeting()) }
+    react.html { u => u.p(text) }
+}

@@ -1,0 +1,9 @@
+namespace tour_words.tests
+
+test "tour: the most used word comes first, ties in order, and case doesn't matter" {
+    provide { tour_words.Here } {
+        let hits = tour_words.Words.top("The cat, the dog; a cat's THE é", 3)?
+        assert hits == [tour_words.Hit { word: "the", count: 3 }, tour_words.Hit { word: "a", count: 1 }, tour_words.Hit { word: "cat", count: 1 }]
+        assert (try { tour_words.Words.top(" ,. ", 3)?; 0u64 } catch { tour_words.NoWords { looked_at } => looked_at, _ => ? }) == 4
+    }
+}

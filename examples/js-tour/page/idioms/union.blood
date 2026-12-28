@@ -1,0 +1,25 @@
+namespace tour.idioms.union
+
+/// `number | "auto" | string[]`
+pub enum Width { Auto, Px(f64), Sum(Vec<str>) }
+impl js.Untagged for Width {}
+impl js.Kebab for Width {}
+
+pub struct BarProps { width: Width }
+
+pub fn bar(p: BarProps) -> react.Element needs { react.Render } {
+    let css = match p.width {
+        .Auto => "auto"
+        .Px(n) => "${n}px"
+        .Sum(parts) => "calc(${std.text.join(parts, " + ")})"
+    }
+    react.html { u => u.div(class_name: "bar", style: react.Style { width: css.clone() }) { u => u.text(css) } }
+}
+
+pub fn bars() -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.show(bar, BarProps { width: .Auto })
+        u.show(bar, BarProps { width: .Px(180.0) })
+        u.show(bar, BarProps { width: .Sum(["40%", "20px"]) })
+    }
+}

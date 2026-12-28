@@ -1,0 +1,17 @@
+namespace tour.language.copies
+
+pub struct Seat { name: str, taken: bool }
+pub struct Row { letter: str, seats: Vec<Seat> }
+
+/// A new row with one seat taken. The old row stays as it was.
+pub fn book(row: Row, at: u64) -> Row {
+    let next = row.clone()
+    next.seats[at].taken = true
+    next
+}
+
+pub fn free(row: Row) -> u64 {
+    let n: u64 = 0
+    for s in row.seats { if !s.taken { n += 1 } }
+    n
+}

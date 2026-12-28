@@ -1,0 +1,11 @@
+namespace tour.fixed.key
+
+pub struct ListProps { names: Vec<str> }
+
+pub fn names(p: ListProps) -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.ul { u =>
+            for n in p.names { u.li(key: n.clone()) { u => u.text(n) } }
+        }
+    }
+}

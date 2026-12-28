@@ -1,0 +1,19 @@
+namespace tour.language.failures
+
+pub struct BadLine { line: u64, text: str }
+
+/// Adds the numbers in a text, one on each line.
+pub fn add_up(text: str) -> i64 fails { BadLine } {
+    let sum: i64 = 0
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        sum += std.text.parse_i64(lines[i].trim()) ?? fail BadLine { line: i + 1, text: lines[i].clone() }
+    }
+    sum
+}
+
+pub fn report(text: str) -> str {
+    try { "The sum is ${add_up(text)?}." } catch {
+        BadLine { line, text } => "Line $line has \"$text\", which is not a number."
+    }
+}

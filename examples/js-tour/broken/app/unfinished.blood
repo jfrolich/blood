@@ -1,0 +1,10 @@
+namespace app.unfinished
+
+pub enum Payment { Cash, Card { number: str }, Invoice { days: u32 } }
+
+pub fn wait(p: Payment) -> u32 {
+    match p {
+        .Cash => 0
+        .Card { .. } => 1
+    }
+}

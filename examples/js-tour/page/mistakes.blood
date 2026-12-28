@@ -1,0 +1,73 @@
+/// Mistakes with what the build says about them, and the version that builds.
+namespace tour.mistakes
+
+pub struct Mistake { name: str, file: str, line: u64, fix: str }
+
+/// `line` is where the mistake is. The build names the line its function starts on.
+pub const LANGUAGE: [Mistake; 4] = [
+    Mistake { name: "Unhandled failure", file: "unhandled", line: 10, fix: "`price` can fail, so `label` either handles that or says that it can fail too." }
+    Mistake { name: "Forgotten case", file: "unfinished", line: 6, fix: "Someone can pay by invoice, so say how long that takes." }
+    Mistake { name: "Changed argument", file: "lent", line: 5, fix: "The caller only lent its list, so nothing can sort it in place. Sort a copy." }
+    Mistake { name: "Late callback", file: "late", line: 7, fix: "The callback runs after the loop, when `left` is something else. Give it a value that stays." }
+]
+pub const REACT: [Mistake; 8] = [
+    Mistake { name: "Early return", file: "condition", line: 7, fix: "Call the hook first, then decide." }
+    Mistake { name: "Changed state", file: "state", line: 8, fix: "State is a view, so nothing can change it in place. `.to_owned()` gives a copy to change." }
+    Mistake { name: "Missing key", file: "key", line: 8, fix: "Name each row, so React can follow it when the list changes." }
+    Mistake { name: "Clock in a render", file: "impure", line: 6, fix: "The build looks through `greeting` and finds the clock. An effect may read it." }
+    Mistake { name: "Fetch in a render", file: "wait", line: 9, fix: "Fetch in an effect. React stops the request when the component goes away." }
+    Mistake { name: "Lost variable", file: "local", line: 6, fix: "A local is gone after the render. Keep the count in state." }
+    Mistake { name: "Forgotten case", file: "missing", line: 8, fix: "The page can also fail, so say what it shows then." }
+    Mistake { name: "Misspelled prop", file: "prop", line: 10, fix: "Props are a struct. Only its own fields build." }
+]
+
+pub struct FixedProps { file: str }
+priv fn fixed(p: FixedProps) -> react.Element needs { react.Render } {
+    react.html { u =>
+        match p.file {
+            "condition" => u.show(tour.fixed.condition.name, tour.fixed.condition.NameProps { known: true })
+            "state" => u.mount(tour.fixed.state.names)
+            "key" => u.show(tour.fixed.key.names, tour.fixed.key.ListProps { names: ["Ada", "Grace"] })
+            "impure" => u.mount(tour.fixed.impure.hello)
+            "wait" => u.mount(tour.fixed.wait.hello)
+            "local" => u.mount(tour.fixed.local.counter)
+            "missing" => u.show(tour.fixed.missing.content, tour.fixed.missing.ViewProps { page: .Failed { why: "no connection" } })
+            "prop" => u.mount(tour.fixed.prop.cards)
+            "unhandled" => { u.p(tour.fixed.unhandled.label(1)); u.p(tour.fixed.unhandled.label(7)) }
+            "unfinished" => u.p("An invoice takes ${tour.fixed.unfinished.wait(.Invoice { days: 30 })} days.")
+            "lent" => u.p("The best of 3, 9 and 4 is ${tour.fixed.lent.best([3, 9, 4])}.")
+            _ => u.button("Count down in the console", r#type: "button", on_click: react.on { _ => tour.fixed.late.count_down(3) })
+        }
+    }
+}
+
+/// What the build said about a file, from `broken/refused.txt`.
+pub fn said(all: str, file: str) -> str {
+    for part in all.split("== ") {
+        if part.starts_with("$file\n") { return part[file.len() + 1..part.len()].trim_end() }
+    }
+    "nothing about $file"
+}
+
+pub struct MistakesProps { mistakes: Vec<Mistake> }
+pub fn mistakes(p: MistakesProps) -> react.Element needs { react.Render } {
+    let (at, set_at) = react.use_value(0u64)
+    let (mended, set_mended) = react.use_value(false)
+    let m = p.mistakes[at]
+    react.html { u =>
+        u.show(tour.parts.tabs, tour.parts.TabsProps { label: "Mistakes", names: [d.name.clone() for d in p.mistakes], at, on_pick: js.on { n => { set_at.to(n); set_mended.to(false) } } })
+        if mended {
+            u.show(tour.code.code, tour.code.CodeProps { text: tour.code.file("fixed/${m.file}.blood"), lang: .Blood, label: "The version that builds" })
+        } else {
+            u.show(tour.code.code, tour.code.CodeProps { text: tour.code.file("broken/${m.file}.blood"), lang: .Blood, label: "The mistake", lit: [m.line], wrong: true })
+        }
+        u.div(class_name: "verdict", role: "status") { u =>
+            if mended { u.p_with { u => tour.parts.prose(mut u, m.fix) } }
+            else { u.pre(said(tour.code.file("refused.txt"), m.file), class_name: "refused", tab_index: 0, aria_label: "What the build says") }
+        }
+        u.div(class_name: "actions") { u =>
+            u.button(if mended { "Break it again" } else { "Fix it" }, r#type: "button", on_click: react.on { _ => set_mended.to(!mended) })
+            if mended { u.div(class_name: "stage demo small", key: m.file.clone()) { u => u.show(fixed, FixedProps { file: m.file.clone() }) } }
+        }
+    }
+}

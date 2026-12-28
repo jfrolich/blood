@@ -1,0 +1,10 @@
+namespace app.late
+
+/// Counts down in the console, a second from now.
+pub fn count_down(from: u32) {
+    let left = from
+    while left > 0 {
+        let _ = js.after(1000, { => js.log("$left") })
+        left -= 1
+    }
+}

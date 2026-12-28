@@ -1,0 +1,17 @@
+namespace tour.idioms.context
+
+pub fn accent() -> react.Context<js.Text> {
+    js.once { => react.create_context(js.Text.of("crimson")) }
+}
+
+pub fn dot() -> react.Element needs { react.Render } {
+    let color = react.use_context(accent())
+    react.html { u => u.span("● ${color.to_str()}", style: react.Style { color: color.to_str() }) }
+}
+
+pub fn palette() -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.mount(dot)
+        u.provide(accent(), react.Given { value: js.Text.of("gold") }) { u => u.mount(dot) }
+    }
+}

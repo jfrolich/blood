@@ -1,0 +1,2 @@
+/// The contract between the tour's page and its Wasm module, and the work itself.
+Package { name: "tour_words", src: ".", deps: [Dep { name: "remote" }] }

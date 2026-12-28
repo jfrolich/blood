@@ -1,0 +1,2 @@
+/// `tour_words` as a Wasm module, which both the page and the server load.
+Package { name: "tour_native", src: ".", ffi: Ffi { symbols: ["blood_answer"] }, deps: [Dep { name: "tour_words" }, Dep { name: "remote.wasm", allow_ffi: true }] }

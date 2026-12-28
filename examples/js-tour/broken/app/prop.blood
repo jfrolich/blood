@@ -1,0 +1,11 @@
+namespace app.prop
+
+pub struct CardProps { title: str, wide: bool = false }
+
+pub fn card(p: CardProps) -> react.Element needs { react.Render } {
+    react.html { u => u.h3(p.title, class_name: if p.wide { "wide" } else { "" }) }
+}
+
+pub fn cards() -> react.Element needs { react.Render } {
+    react.html { u => u.show(card, CardProps { titel: "Mars" }) }
+}

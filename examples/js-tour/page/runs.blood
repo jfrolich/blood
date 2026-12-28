@@ -1,0 +1,119 @@
+/// Something to press for each example of the language. The examples have no page in them.
+namespace tour.runs
+
+pub fn bill() -> react.Element needs { react.Render } {
+    let (bread, set_bread) = react.use_value(3u32)
+    let items = tour.language.functions.lunch()
+    items[0].count = bread
+    react.html { u =>
+        u.ul { u => for i in items.view_of() { u.li(key: i.name.clone()) { u => u.text("${i.count} × ${i.name}, ${i.price} cents") } } }
+        u.p("Total: ${tour.language.functions.total(items)} cents")
+        u.button("One bread more", on_click: react.on { _ => set_bread.to(bread + 1) })
+    }
+}
+
+pub fn shape() -> react.Element needs { react.Render } {
+    let (shape, set_shape) = react.use_state<tour.language.enums.Shape>(.Circle { radius: 2.0 })
+    react.html { u =>
+        u.p(match shape {
+            .Circle { radius } => "A circle with radius ${(radius * 100.0).round() / 100.0}"
+            .Box { width, height } => "A box of ${(width * 100.0).round() / 100.0} by ${(height * 100.0).round() / 100.0}"
+            .Dot => "A dot"
+        })
+        u.p("Area: ${(tour.language.enums.area(shape) * 100.0).round() / 100.0}", role: "status")
+        u.button("Circle", on_click: react.on { _ => set_shape.to(.Circle { radius: 2.0 }) })
+        u.button("Box", on_click: react.on { _ => set_shape.to(.Box { width: 3.0, height: 2.0 }) })
+        u.button("Dot", on_click: react.on { _ => set_shape.to(.Dot) })
+        u.button("Grow", on_click: react.on { _ => set_shape.update { s => tour.language.enums.grow(s, 1.5) } })
+    }
+}
+
+pub fn sum() -> react.Element needs { react.Render } {
+    let (text, set_text) = react.use_state("12\n30\nx")
+    react.html { u =>
+        u.textarea(aria_label: "Numbers, one on each line", rows: 3, value: text.to_owned(), on_change: react.on { e => set_text.to(e.value()) })
+        u.p(tour.language.failures.report(text), role: "status")
+    }
+}
+
+/// What `f` gives, or the trap that stopped it. Blood code can't catch one, so JavaScript does.
+priv fn outcome(f: () -> str) -> str { js.expr("((f) => { try { return f(); } catch (error) { return String(error); } })(#0)", pure: true) }
+pub fn power() -> react.Element needs { react.Render } {
+    let (n, set_n) = react.use_value(4u32)
+    react.html { u =>
+        u.input(r#type: "range", min: "0", max: "42", aria_label: "Exponent", value: "$n", on_change: react.on { e => set_n.to(std.num.parse_u32(e.value()) ?? 0) })
+        u.p("3 to the power $n")
+        u.p(outcome { => "${tour.language.numbers.power(n)}" }, class_name: "result", role: "status")
+        u.p("Hash of the text $n: ${tour.language.numbers.hash("$n")}")
+    }
+}
+
+priv fn same(a: tour.language.copies.Seat, b: tour.language.copies.Seat) -> bool { js.expr("#0 === #1", pure: true) }
+priv fn row() -> tour.language.copies.Row { tour.language.copies.Row { letter: "C", seats: [tour.language.copies.Seat { name: "C$n", taken: false } for n in 1..7] } }
+pub fn seats() -> react.Element needs { react.Render } {
+    let (now, set_now) = react.use_state(row())
+    let (before, set_before) = react.use_state(row())
+    let kept: u64 = 0
+    for i in 0..now.seats.len() { if same(now.seats[i], before.seats[i]) { kept += 1 } }
+    react.html { u =>
+        for i in 0..now.seats.len() {
+            u.button(now.seats[i].name, key: "$i", disabled: now.seats[i].taken, on_click: react.on { _ => { set_before.to(now.to_owned()); set_now.to(tour.language.copies.book(now, i)) } })
+        }
+        u.p("${tour.language.copies.free(now)} free")
+        u.p(if tour.language.copies.free(now) == 6 { "Book a seat." } else { "The new row shares $kept of its 6 seats with the old one." }, role: "status")
+    }
+}
+
+pub fn near() -> react.Element needs { react.Render } {
+    let (east, set_east) = react.use_value(3u32)
+    let shops: Vec<tour.language.generics.Shop> = [
+        tour.language.generics.Shop { name: "Baker", east: east.to_f64(), north: 2.0 }
+        tour.language.generics.Shop { name: "Grocer", east: 4.0, north: 3.0 }
+    ]
+    react.html { u =>
+        u.input(r#type: "range", min: "0", max: "9", aria_label: "How far east the baker is", value: "$east", on_change: react.on { e => set_east.to(std.num.parse_u32(e.value()) ?? 0) })
+        u.p("The baker is $east east and 2 north, the grocer 4 east and 3 north.")
+        if tour.language.generics.nearest(shops) is .Some(i) { u.p("Nearest: ${shops[i].name}", role: "status") }
+    }
+}
+
+pub fn greet() -> react.Element needs { react.Render } {
+    let (name, set_name) = react.use_state("Ada")
+    let (now, set_now) = react.use_state("")
+    let (nine, set_nine) = react.use_state("")
+    react.use_effect { => { set_now.to(tour.language.services.now(name)); set_nine.to(tour.language.services.at_nine(name)) } }
+    react.html { u =>
+        u.input(aria_label: "Name", value: name.to_owned(), on_change: react.on { e => set_name.to(e.value()) })
+        u.p("Your clock: $now", role: "status")
+        u.p("A clock fixed at nine: $nine")
+    }
+}
+
+pub fn years() -> react.Element needs { react.Render } {
+    let (said, set_said) = react.use_state("")
+    react.html { u =>
+        u.button("Mars and Saturn", on_click: react.on { _ =>
+            set_said.to("Asking for both...")
+            set_said.to(try { tour.language.waiting.compare(4, 6)? } catch { js.Error { message, .. } => "It failed: $message" })
+        })
+        u.button("Venus and Pluto", on_click: react.on { _ =>
+            set_said.to("Asking for both...")
+            set_said.to(try { tour.language.waiting.compare(2, 9)? } catch { js.Error { message, .. } => "It failed: $message" })
+        })
+        u.p(said, role: "status")
+    }
+}
+
+pub fn title() -> react.Element needs { react.Render } {
+    let (text, set_text) = react.use_state("Blood compiles to JavaScript")
+    let post = tour.language.bindings.post(text)
+    react.html { u =>
+        u.input(aria_label: "Title", value: text.to_owned(), on_change: react.on { e => set_text.to(e.value()) })
+        u.p(post.path, role: "status")
+        u.p(post.size)
+    }
+}
+
+pub fn program() -> react.Element needs { react.Render } {
+    react.html { u => u.pre(tour.code.file("ran.txt"), class_name: "terminal", tab_index: 0, aria_label: "The program in Node") }
+}

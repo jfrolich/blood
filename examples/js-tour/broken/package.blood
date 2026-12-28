@@ -1,0 +1,2 @@
+/// Mistakes that do not build. The page shows them with what the build says.
+Package { name: "app", src: "app", deps: [Dep { name: "js" }, Dep { name: "react" }] }

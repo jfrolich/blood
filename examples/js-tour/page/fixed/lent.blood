@@ -1,0 +1,8 @@
+namespace tour.fixed.lent
+
+/// The highest score.
+pub fn best(scores: Vec<u32>) -> u32 {
+    let sorted = scores.clone()
+    sorted.sort()
+    sorted[sorted.len() - 1]
+}

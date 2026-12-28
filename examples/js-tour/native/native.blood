@@ -1,0 +1,6 @@
+namespace tour_native
+
+@export("blood_answer")
+pub fn answer(request: [u8]) needs { remote.wasm.Page } {
+    remote.wasm.serve(request) { r => provide { tour_words.Here } { tour_words.Words.answer(r) } }
+}

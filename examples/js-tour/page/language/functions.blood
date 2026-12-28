@@ -1,0 +1,19 @@
+namespace tour.language.functions
+
+/// A line on a bill, with its price in cents.
+pub struct Item { name: str, price: u32, count: u32 = 1 }
+
+pub fn total(items: Vec<Item>) -> u32 {
+    let sum: u32 = 0
+    for i in items { sum += i.price * i.count }
+    sum
+}
+
+/// The names of everything that costs a euro or more.
+pub fn dear(items: Vec<Item>) -> Vec<str> {
+    [i.name.clone() for i in items if i.price >= 100]
+}
+
+pub fn lunch() -> Vec<Item> {
+    [Item { name: "Bread", price: 85, count: 3 }, Item { name: "Soup", price: 450 }]
+}

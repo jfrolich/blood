@@ -1,0 +1,17 @@
+namespace tour.language.numbers
+
+/// Three to the power `n`.
+pub fn power(n: u32) -> u64 {
+    let out: u64 = 1
+    for _ in 0..n { out *= 3 }
+    out
+}
+
+/// Mixes text into 32 bits, wrapping around on purpose.
+pub fn hash(text: str) -> u32 {
+    let h: u32 = 2166136261
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u32()).wrapping_mul(16777619)
+    }
+    h
+}

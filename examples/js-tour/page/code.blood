@@ -1,0 +1,145 @@
+/// Shows code: colours it, and links each line of Blood to the lines of JavaScript it became.
+namespace tour.code
+
+@derive(Copy, Eq)
+pub enum Lang { Blood, Js }
+@derive(Copy, Eq)
+priv enum Kind { Plain, Word, Type, Text, Note, Sign }
+priv struct Piece { kind: Kind, text: str }
+priv struct Line { pieces: Vec<Piece>, indent: u64 }
+
+priv const BLOOD_WORDS: str = " namespace pub priv fn struct enum service layer bundle impl for in if else match let mut move needs fails fail try catch provide all race with_timeout while loop return break continue is true false self defer test assert const "
+priv const JS_WORDS: str = " import from export default function const let return if else for of async await try catch throw break continue new typeof true false null undefined as type interface instanceof "
+
+priv fn letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '$' || b >= 0x80 }
+
+/// The pieces of one line. `text` is on a single line in both languages here, so a line is enough.
+priv fn cut(line: str, lang: Lang) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let i: u64 = 0
+    while i < line.len() {
+        let from = i
+        let b = line.byte(i)
+        let kind = if b == '/' && i + 1 < line.len() && (line.byte(i + 1) == '/' || line.byte(i + 1) == '*') && (i == 0 || line.byte(i - 1) != ':') {
+            i = line.len()
+            Kind.Note
+        } else if b == '"' || b == '`' {
+            i += 1
+            while i < line.len() && line.byte(i) != b { i += if line.byte(i) == '\\' { 2 } else { 1 } }
+            i = if i < line.len() { i + 1 } else { line.len() }
+            Kind.Text
+        } else if letter(b) {
+            while i < line.len() && letter(line.byte(i)) { i += 1 }
+            let word = line[from..i]
+            let words = if lang == .Blood { BLOOD_WORDS } else { JS_WORDS }
+            if b >= '0' && b <= '9' { Kind.Text } else if words.contains(" $word ") { Kind.Word } else if b >= 'A' && b <= 'Z' { Kind.Type } else { Kind.Plain }
+        } else if b == ' ' {
+            while i < line.len() && line.byte(i) == ' ' { i += 1 }
+            Kind.Plain
+        } else {
+            while i < line.len() && !letter(line.byte(i)) && line.byte(i) != ' ' && line.byte(i) != '"' && line.byte(i) != '`' && (line.byte(i) != '/' || i == from) { i += 1 }
+            Kind.Sign
+        }
+        out.push(Piece { kind, text: line[from..i].clone() })
+    }
+    out
+}
+
+priv fn lines(text: str, lang: Lang) -> Vec<Line> {
+    [Line { pieces: cut(l, lang), indent: l.len() - l.trim_start().len() } for l in text.trim_end().split("\n")]
+}
+
+/// Two lines that belong together, counted from 1.
+@derive(Copy)
+pub struct Link { blood: u64, js: u64 }
+
+priv struct Map3 { mappings: str }
+priv const DIGITS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Reads the source map `blood build` wrote.
+pub fn links(map: str) -> Vec<Link> {
+    let m = try { js.from_json<Map3>(map)?.mappings } catch { js.Error { message, .. } => { js.log("no source map: $message"); "" } }
+    let out: Vec<Link> = []
+    let line: i64 = 0
+    let rows = m.split(";")
+    for at in 0..rows.len() {
+        for mark in rows[at].split(",") {
+            let steps = numbers(mark)
+            if steps.len() < 4 { continue }
+            line += steps[2]
+            let link = Link { blood: (line + 1).to_u64(), js: at + 1 }
+            if !(out.any { l => l.blood == link.blood && l.js == link.js }) { out.push(link) }
+        }
+    }
+    out
+}
+/// Numbers in base 64: five bits a digit, the sixth says that more follow, and the lowest is the sign.
+priv fn numbers(mark: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let value: i64 = 0
+    let unit: i64 = 1
+    for i in 0..mark.len() {
+        let digit = (std.text.find(DIGITS, mark[i..i + 1]) ?? 0).to_i64()
+        value += digit % 32 * unit
+        unit *= 32
+        if digit < 32 {
+            out.push(if value % 2 == 1 { 0 - value / 2 } else { value / 2 })
+            value = 0
+            unit = 1
+        }
+    }
+    out
+}
+
+/// The text of the page's own files, by paths such as `wait.blood` and `idioms/state.jsx`.
+priv fn files() -> js.Record<str> { js.value("#sources", "default") }
+priv fn at(r: js.Record<str>, path: str) -> Option<str> { js.expr("#0[#1]", pure: true) }
+pub fn all() -> Vec<(str, str)> { files().pairs() }
+pub fn file(path: str) -> str { at(files(), path) ?? "// $path is missing" }
+
+/// One definition of a file, from the line that has `start` to the brace that closes it, with the
+/// comments above it.
+pub fn part(text: str, start: str) -> str {
+    let all = text.split("\n")
+    let .Some(from) = first(all, 0, { l => l.contains(start) }) else { return "// no $start" }
+    let to = if all[from].ends_with("}") { from } else { first(all, from, { l => l.starts_with("}") }) ?? all.len() - 1 }
+    while from > 0 && (all[from - 1].starts_with("//") || all[from - 1].starts_with("@")) { from -= 1 }
+    std.text.join(all.slice(from, to + 1), "\n")
+}
+priv fn first(all: Vec<str>, from: u64, fits: (str) -> bool) -> Option<u64> {
+    for i in from..all.len() { if fits(all[i]) { return .Some(i) } }
+    .None
+}
+
+pub struct CodeProps {
+    text: str
+    lang: Lang
+    label: str
+    /// The lines to light up, and whether that is because something is wrong with them.
+    lit: Vec<u64> = []
+    wrong: bool = false
+    on_point: js.Fn<fn(u64) -> ()> = js.unset()
+}
+
+pub fn code(p: CodeProps) -> react.Element needs { react.Render } {
+    let shown = react.use_memo { => lines(p.text, p.lang) }
+    react.html { u =>
+        u.pre_with(class_name: "code", aria_label: p.label.clone(), tab_index: 0) { u =>
+            for i in 0..shown.len() {
+                let lit = p.lit.contains(i + 1)
+                u.code_with(key: "$i", class_name: if !lit { "line" } else if p.wrong { "line wrong" } else { "line lit" },
+                    style: react.Style {}.with("--hang", "${shown[i].indent + 2}ch"),
+                    on_pointer_enter: react.on { _ => p.on_point.send(i + 1) }) { u =>
+                    for k in 0..shown[i].pieces.len() {
+                        let piece = shown[i].pieces[k]
+                        match piece.kind {
+                            .Plain => u.text(piece.text)
+                            _ => u.span(piece.text, key: "$k", class_name: match piece.kind { .Word => "tk-word", .Type => "tk-type", .Text => "tk-text", .Note => "tk-note", _ => "tk-sign" })
+                        }
+                    }
+                    u.text("\n")
+                }
+            }
+        }
+    }
+}

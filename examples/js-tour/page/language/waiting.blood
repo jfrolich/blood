@@ -1,0 +1,14 @@
+namespace tour.language.waiting
+
+pub struct Planet { name: str, year: u32 }
+
+priv fn planet(id: u32) -> Planet needs { std.tasks.Tasks } fails { js.Error } {
+    js.fetch("/api/planet/$id?ms=300")?.json()?
+}
+
+/// Asks for two planets at once.
+pub fn compare(a: u32, b: u32) -> str needs { std.tasks.Tasks } fails { js.Error } {
+    let (one, two) = all { planet(a)?, planet(b)? }
+    let slow = if one.year > two.year { one } else { two }
+    "${slow.name} has the longer year: ${slow.year} days."
+}

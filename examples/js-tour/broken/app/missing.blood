@@ -1,0 +1,13 @@
+namespace app.missing
+
+pub enum Page { Loading, Failed { why: str }, Ready { names: Vec<str> } }
+pub struct ViewProps { page: Page }
+
+pub fn content(p: ViewProps) -> react.Element needs { react.Render } {
+    react.html { u =>
+        match p.page {
+            .Loading => u.p("Loading")
+            .Ready { names } => u.p(std.text.join(names, ", "))
+        }
+    }
+}

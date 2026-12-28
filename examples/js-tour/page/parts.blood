@@ -1,0 +1,66 @@
+/// What the sections share: a band with its title, tabs, and text with code in it.
+namespace tour.parts
+
+/// Text where backquotes mark code and asterisks mark a stamp.
+pub fn prose(mut u: react.Ui, text: str) {
+    let bits = text.split("`")
+    for i in 0..bits.len() {
+        if i % 2 == 1 { u.code(bits[i], key: "$i") } else { u.group(react.Key { key: "$i" }) { u => stamped(mut u, bits[i]) } }
+    }
+}
+priv fn stamped(mut u: react.Ui, text: str) {
+    let bits = text.split("*")
+    for i in 0..bits.len() {
+        if i % 2 == 1 { u.strong(bits[i], key: "$i", class_name: "stamp") } else { u.group(react.Key { key: "$i" }) { u => u.text(bits[i]) } }
+    }
+}
+
+pub struct BandProps { id: str, title: str, notes: Vec<str>, body: react.Element }
+/// A section: what it is about on the left, the thing itself on the right.
+pub fn band(p: BandProps) -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.section(class_name: "band", id: p.id.clone(), aria_labelledby: "${p.id}-title") { u =>
+            u.div(class_name: "rail") { u =>
+                u.h2(p.title, id: "${p.id}-title")
+                for i in 0..p.notes.len() { u.p_with(key: "$i") { u => prose(mut u, p.notes[i]) } }
+            }
+            u.div(class_name: "body") { u => u.add(p.body) }
+        }
+    }
+}
+
+pub struct TabsProps { label: str, names: Vec<str>, at: u64, on_pick: js.Fn<fn(u64) -> ()> }
+/// Tabs that arrow keys move through.
+pub fn tabs(p: TabsProps) -> react.Element needs { react.Render } {
+    let row = react.use_node()
+    let go = react.on { e: react.Event<react.Keyboard> =>
+        let n = p.names.len()
+        let to = match e.key() { "ArrowRight" => (p.at + 1) % n, "ArrowLeft" => (p.at + n - 1) % n, "Home" => 0, "End" => n - 1, _ => return }
+        e.prevent_default()
+        p.on_pick.send(to)
+        if row.node() is .Some(list) { if list.find("button:nth-child(${to + 1})") is .Some(tab) { tab.focus() } }
+    }
+    react.html { u =>
+        u.div(class_name: "tabs", role: "tablist", r#ref: row, aria_label: p.label.clone(), on_key_down: go) { u =>
+            for i in 0..p.names.len() {
+                u.button(p.names[i], key: "$i", role: "tab", r#type: "button", aria_selected: i == p.at,
+                    tab_index: if i == p.at { 0 } else { -1 }, on_click: react.on { _ => p.on_pick.send(i) })
+            }
+        }
+    }
+}
+
+/// Definitions of this page's files, each by its file and how it starts.
+pub struct SourceProps { blood: Vec<(str, str)>, js: Vec<(str, str)> }
+/// Blood of this page, and the JavaScript it became.
+pub fn source(p: SourceProps) -> react.Element needs { react.Render } {
+    let (side, set_side) = react.use_value(0u64)
+    react.html { u =>
+        u.div(class_name: "source") { u =>
+            u.show(tabs, TabsProps { label: "Language", names: ["Blood", "What it prints"], at: side, on_pick: js.on { i => set_side.to(i) } })
+            if side == 0 { u.show(tour.code.code, tour.code.CodeProps { text: gathered(p.blood), lang: .Blood, label: "Blood" }) }
+            else { u.show(tour.code.code, tour.code.CodeProps { text: gathered(p.js), lang: .Js, label: "JavaScript" }) }
+        }
+    }
+}
+priv fn gathered(parts: Vec<(str, str)>) -> str { std.text.join([tour.code.part(tour.code.file(file), start) for (file, start) in parts], "\n\n") }

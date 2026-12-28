@@ -1,0 +1,24 @@
+namespace tour.idioms.reducer
+
+pub enum Light { Off, On { level: u32 } }
+pub enum Turn { Flip, Brighter }
+
+pub fn step(light: Light, turn: Turn) -> Light {
+    match (light, turn) {
+        (.Off, _) => .On { level: 1 }
+        (.On { .. }, .Flip) => .Off
+        (.On { level }, .Brighter) => .On { level: if level == 5 { 5 } else { level + 1 } }
+    }
+}
+
+pub fn lamp() -> react.Element needs { react.Render } {
+    let (light, turn) = react.use_reducer(step, Light.Off)
+    react.html { u =>
+        match light {
+            .Off => u.p("It is dark.")
+            .On { level } => u.meter("$level of 5", min: "0", max: "5", value: "$level")
+        }
+        u.button("Switch", on_click: react.on { _ => turn.send(.Flip) })
+        u.button("Brighter", on_click: react.on { _ => turn.send(.Brighter) })
+    }
+}

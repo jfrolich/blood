@@ -1,0 +1,20 @@
+/// A page of a Next.js app: `app/planets/page.jsx`.
+namespace tour.idioms.server
+
+pub struct Planet { name: str, year: u32 }
+
+priv fn load() -> Vec<Planet> needs { std.tasks.Tasks } {
+    try { js.fetch("https://example.com/planets")?.json()? } catch { js.Error { .. } => [] }
+}
+
+/// It may wait while it renders, because it runs once, on the server.
+pub fn default() -> react.Element needs { react.Server } {
+    let planets = load()
+    react.html { u =>
+        u.ul { u =>
+            for p in planets.view_of() {
+                u.li(key: p.name.clone()) { u => u.text("${p.name}: ${p.year} days") }
+            }
+        }
+    }
+}
