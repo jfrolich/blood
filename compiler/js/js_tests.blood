@@ -198,6 +198,19 @@ pub fn card(props: Props) -> Element needs { Hooks, std.tasks.Tasks } { use_effe
     assert second.contains("$$.leaving(error)") && !second.contains("rest(2") && std.text.count(second, "log(1)") == 2
 }
 
+test "js: a block that waits stops with the task that runs it, not the one it is written in" {
+    let js = made("""
+${WAITS}${REACT}pub fn rest(id: u32) needs { std.tasks.Tasks } { try { let _ = js.load(id)? } catch { js.Error { .. } => () } }
+pub fn later(n: u32, f: (u32) -> ()) needs { std.tasks.Tasks } { rest(n); f(n) }
+pub fn card(props: Props) -> Element needs { Hooks, std.tasks.Tasks } { use_effect { => later(1) { n => { rest(n); rest(props.id) } } }; html { u => p(mut u, props.title) } }
+""", "react.card")?
+    let later = js[std.text.find(js, "async function later(n, f, signal)") ?? 0..js.len()]
+    assert later.contains("f(n, signal)")
+    let block = js[std.text.find(js, "later(1, async (n, signal") ?? js.len()..js.len()]
+    let name = block[std.text.find(block, "signal") ?? 0..std.text.find(block, ")") ?? 0]
+    assert name.len() > 0 && block.contains("rest(n, $name)") && block.contains("rest(props.id, $name)")
+}
+
 test "js: a failure of a block passes through a function that stays a call as the error it is" {
     let js = made("""
 namespace std;

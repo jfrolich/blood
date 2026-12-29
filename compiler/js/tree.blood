@@ -84,7 +84,8 @@ pub const READS: str = "reads"
 /// The `text` of a call to a hook, whose result React may give again on the next render; `new` on
 /// a call that constructs.
 pub const HOOK: str = "hook"
-/// A call that makes a layer: the runtime gives the same object for the same arguments.
+/// A call that makes a layer: the runtime gives the same object for the same arguments. A bit of `id` is
+/// set for each argument that is a `let` of the layer.
 pub const LAYER: str = "layer"
 /// The `id` of a call of the runtime that can stop the program for some arguments, and not for these.
 pub const NEVER_STOPS: u32 = 1

@@ -51,6 +51,7 @@ pub fn build(roots: Vec<str>, extras: Vec<str>, load: |Vec<str>| -> Vec<Option<M
         for one in move load(step)? {
             let .Some(m) = one else { continue }
             for r in m.env.slot { if row_label(m, .Some(r)) is .Some(n) && !seen.contains_str(n) { next.push(n.to_owned()) } }
+            for g in m.graphs { layers_in(m, g, mut next) }
             ready(mut m)
             members.insert(m.name.clone(), m)
         }
@@ -119,6 +120,11 @@ pub fn build(roots: Vec<str>, extras: Vec<str>, load: |Vec<str>| -> Vec<Option<M
     let left: [Member] = w.members.values_view_mut()
     provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_for_chunks_mut(mut left, 8, |_at: u64, mut part: [Member]| -> () { for m in mut part { m.graphs = []; m.env = blood.Sigs.empty() } }) }
     out
+}
+/// The layers a graph provides: one out of a bundle is not among the definitions it names.
+priv fn layers_in(m: Member, g: blood.cfg.Cfg, mut out: Vec<str>) {
+    for e in g.evidence { if e is .Impl { slot, .. } && row_label(m, blood.row_at(m.env, slot)) is .Some(n) { out.push(n.to_owned()) } }
+    for c in g.closures.rows { layers_in(m, c.body, mut out) }
 }
 /// What the whole program says about its parts.
 pub struct Whole {
@@ -311,7 +317,7 @@ priv fn lower_member(m: Member, w: Whole, twin: Pause) -> Option<Item> fails { R
             }
             let dicts = add_bounds(mut c, m, 0)
             let services = add_services(mut c, m, needed(m, m.name, m.sig))
-            if fact.stops && fact.waits.is_some() { c.signal = .Some(c.fresh("signal", .Param)) }
+            if fact.stops && pause is .Waits { c.signal = .Some(c.fresh("signal", .Param)) }
             let f = function_of(mut c, m, cfg, [blood.Ordinal.of(i) for i in 0..params.len()], .None)?
             // A helper that takes the builder gives its children back.
             if f.op is .Kids { f = js_node(.Arrow, [js_node(.Params, []), js_node(.Seq, [js_node(.Return, [fragment(f)])])]) }
@@ -327,6 +333,7 @@ priv fn lower_member(m: Member, w: Whole, twin: Pause) -> Option<Item> fails { R
             if c.signal is .Some(s) { f.kids[0].kids.push(js_var(s)) }
             if pause is .Yields { f.text = GENERATOR }
             finish_code(mut f, mut c.vars)?
+            if kind is .Component | .Helper { check_layers(f)? }
             let shape: Shape = .Function
             let js = def_name(m, kind)
             // `tidy` may have found that the function only forwards to another one.

@@ -75,3 +75,42 @@ impl<K: Eq + Hash, V: Eq> Eq for Pair<K, V> { fn eq(a: Self, b: Self) -> bool { 
         assert b2b_read("$dir/out", "app.js").contains("EqForPair($$.eqScalar, $$.eqScalar)")
     }
 }
+
+test "blood build --emit js refuses a component that provides a layer that keeps something" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "js-layers")?
+        defer { std.os.remove_all(dir) ?? () }
+        b2b_put(dir, "workspace.blood", "Workspace { members: [\"react\", \"app\"] }\n")
+        b2b_put(dir, "react/package.blood", "Package { name: \"react\" }\n")
+        b2b_put(dir, "react/react.blood", """
+namespace react;
+pub struct Element { raw: u32 }
+pub struct Ui { raw: u32 }
+pub fn element() requires false { element() }
+pub fn fragment() -> Element requires false { fragment() }
+pub fn html(children: (mut Ui) -> ()) -> Element { fragment() }
+pub fn show<P>(mut u: Ui, view: (P) -> Element, props: P) { element() }
+""")
+        b2b_put(dir, "app/package.blood", "Package { name: \"app\", deps: [Dep { name: \"react\" }] }\n")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 3, b: 1, c: 4, d: 63 }, "")?
+        // Each render would start `one` anew; `n` is the same for the same props.
+        for (layer, code) in [("Fresh", 1u8), ("Given(p.id)", 0u8), ("Bundled", 0u8)] {
+            b2b_put(dir, "app/app.blood", """
+namespace app;
+pub struct Props { id: u32 }
+pub service Keep { fn read() -> u32 }
+pub layer Fresh: Keep { let one: Props = Props { id: 1 }; fn read() -> u32 { one.id } }
+pub layer Given(n: u32): Keep { fn read() -> u32 { n } }
+pub layer Plain: Keep { fn read() -> u32 { 7 } }
+pub bundle Bundled = { Plain }
+pub fn inner(p: Props) -> react.Element needs { Keep } { let n = Keep.read(); react.html { u => if n > p.id { react.show(mut u, { q => inner(q) }, Props { id: n }) } } }
+pub fn card(p: Props) -> react.Element { react.html { u => provide { $layer } { react.show(mut u, { q => inner(q) }, Props { id: 1 }) } } }
+""")
+            let (said, _) = jc_build(dir, b2b_inv("$dir/db", Command.BuildJs { entry: "app", out: "$dir/out" }), id)?
+            assert said.code == code
+            assert said.text.contains("would start what that layer keeps in a `let` anew") == (code != 0u8)
+        }
+    }
+}

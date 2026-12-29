@@ -65,8 +65,8 @@ priv fn mark_named(name: str) -> Option<Mark> {
 }
 
 /// `std` functions, and one of `pkg/remote`, whose JavaScript is shorter or faster than their Blood body, or whose body
-/// needs memory or SIMD. `#n` is an argument, and a leading `+` appends to the text in the first.
-priv const NATIVE: [(str, str); 277] = [
+/// needs memory or SIMD. `#n` is an argument. A leading `+` appends to the text in the first, and `=` replaces it.
+priv const NATIVE: [(str, str); 281] = [
     ("std.Vec.new", "[]"), ("std.Vec.with_capacity", "[]"), ("std.Vec.reserve", "undefined"), ("std.buf.new", "[]"),
     ("std.Vec.any", "#0.some(#1)"), ("std.Vec.all", "#0.every(#1)"), ("std.Vec.map", "#0.map(#1)"), ("std.Vec.view_of", "#0"),
     ("std.Vec.push", "#0.push(#1)"), ("std.Vec.truncate", "$$.truncate(#0, #1)"), ("std.Vec.contains", "$$.contains(#0, #1, #2)"), ("std.Vec.find", "$$.find(#0, #1, #2)"),
@@ -150,6 +150,7 @@ priv const NATIVE: [(str, str); 277] = [
     ("std.put_str_bytes_at", "$$.putText(#0, #1, JSON.stringify($$.decoded(#2)))"),
     ("std.os_errno", "$$.errnoAt(#0)"), ("std.errno_text", "$$.errnoText(#0)"),
     ("std.rt.monotonic_ns", "$$.clock.now()"), ("std.rt.wall_ns", "$$.clock.wall().ns"),
+    ("std.text.clear", "=\"\""), ("std.rt.str_zeroize", "=\"\""), ("std.rt.crypto_volatile_zero_vec_u8", "$$.wipe(#0)"), ("std.sync.next_unique_id", "$$.nextId()"),
     ("std.cell.Cell.new", "new $$.Cell(#0)"), ("std.cell.Cell.get", "#0.v"), ("std.cell.Cell.set", "(#0.v = #1)"), ("std.cell.Cell.replace", "$$.replace(#0, #1)"),
     ("std.sync.Atomic.new", "new $$.Cell(#0)"),
 
@@ -173,7 +174,7 @@ priv const PAUSING: [(str, str); 11] = [
 priv fn pausing(name: str, given: Pause) -> Option<str> {
     for (of, code) in PAUSING {
         if of != name { continue }
-        return .Some(if given is .Waits { "$$.waited(${std.text.replace(code, "#call", "$$.ask")})" } else { std.text.replace(code, "#call", "$$.run") })
+        return .Some(if given is .Waits { "$$.waited(${std.text.replace(code, "#call", "$$.asking(#signal)")})" } else { std.text.replace(code, "#call", "$$.run") })
     }
     .None
 }
@@ -307,13 +308,16 @@ priv fn copier(c: Low, m: Member, g: blood.cfg.Cfg, t: blood.TyId) -> Js {
 
 /// Appends `more` to the text in a place.
 priv fn append_text(mut c: Low, m: Member, g: Body, to: blood.cfg.Arg, move more: Js, mut out: Vec<Js>) fails { Refused } {
+    let old = match to {
+        .Site { site } => read_place(c, m, g, g.cfg.uses.rows[blood.Ordinal.index(site)].place)?
+        .Temp { temp: t } => temp_of(g, t)
+    }
+    replace_text(mut c, m, g, to, js_node(.Concat, [old, more]), mut out)?
+}
+priv fn replace_text(mut c: Low, m: Member, g: Body, to: blood.cfg.Arg, move text: Js, mut out: Vec<Js>) fails { Refused } {
     match to {
-        .Site { site } => {
-            let place = g.cfg.uses.rows[blood.Ordinal.index(site)].place
-            let old = read_place(c, m, g, place)?
-            out.push(write_place(c, m, g, place, js_node(.Concat, [old, more]))?)
-        }
-        .Temp { temp: t } => out.push(js_set(temp_var(g, t), js_node(.Concat, [temp_of(g, t), more])))
+        .Site { site } => out.push(write_place(c, m, g, g.cfg.uses.rows[blood.Ordinal.index(site)].place, text)?)
+        .Temp { temp: t } => out.push(js_set(temp_var(g, t), text))
     }
 }
 
@@ -388,6 +392,7 @@ priv fn lower_call(mut c: Low, m: Member, g: Body, dst: blood.cfg.TempId, callee
             let does = [closure_fact(c, m, id).pause() for id in m.held[c.at].lookup(local) ?? []]
             let pause = if given { c.through } else { for p in does { if !(p is .Never) { break p } } else { .Never } }
             // Only the runtime can tell whether it is one of the functions that yield.
+            if pause is .Waits && c.signal is .Some(s) { values.push(js_var(s)) }
             let sure = if given { m.sig.node is .Fn { params, .. } && params.count { p => m.sig.types.nodes[blood.Ordinal.index(p.ty)] is .Closure } == 1 } else { does.all { p => p is .Yields } }
             let call = js_call(js_var(local), values)
             if pause is .Yields && !sure { call.kids.insert(0, js_named(.Rt, "run", [])) ?? () }
@@ -520,6 +525,7 @@ priv fn call_named(mut c: Low, m: Member, g: Body, dst: blood.cfg.TempId, name: 
             if lent.contains(true) {
                 let vars = [c.fresh("cell", .Hidden) for _ in asked]
                 let inner = [if lent[k] { js_named(.Get, "v", [js_var(vars[k])]) } else { js_var(vars[k]) } for k in 0..vars.len()]
+                if halts(fact, i) && given_pause(c, m, g, args[i]) is .Waits { vars.push(c.fresh("signal", .Param)); inner.push(js_var(vars[vars.len() - 1])) }
                 let call = js_call(x, inner)
                 let yields = given_pause(c, m, g, args[i]) is .Yields
                 x = js_node(.Arrow, [js_node(.Params, [js_var(v) for v in vars]), js_node(.Seq, [js_node(.Return, [if yields { js_named(.Yield, "*", [call]) } else { call }])])])
@@ -532,19 +538,27 @@ priv fn call_named(mut c: Low, m: Member, g: Body, dst: blood.cfg.TempId, name: 
     for (_, d) in dictionaries(c, m, g, name, sig, evidence, type_args, mut e)? { values.push(d.clone()) }
     if twin && name.starts_with("std.tasks.par_") {
         if given is .Yields { fail in_a_task() }
-        let all = js_named(.Method, "map", [values[0].clone(), values[values.len() - 1].clone()])
+        // `map` gives more than the item, so what each gets is spelled out.
+        let item = c.fresh("item", .Hidden)
+        let one = js_call(values[values.len() - 1].clone(), [js_var(item)])
+        if c.signal is .Some(s) { one.kids.push(js_var(s)) }
+        let all = js_named(.Method, "map", [values[0].clone(), js_node(.Arrow, [js_node(.Params, [js_var(item)]), js_node(.Seq, [js_node(.Return, [one])])])])
         // One that is stopped waits for the others to clean up.
         out.push(give(g, dst, awaited(c, if c.stops { js_rt("every", [all]) } else { js_named(.Raw, "Promise.all(#0)", [all]) })))
         return
     }
     let pause: Pause = if twin { given } else if std_waits(name) { .Waits } else { fact.pause() }
     for (_, x) in providers(c, m, g, name, sig, evidence, e, states)? { values.push(x.clone()) }
-    if fact.waits is .Some && fact.stops && c.signal is .Some(s) { values.push(js_var(s)) }
+    if pause is .Waits && fact.stops && c.signal is .Some(s) { values.push(js_var(s)) }
     let quiet = pause is .Never && !(for i in 0..params.len() { if builder_of(m, g, args[i]) is .None && params[i].binder is .Mut { break true } } else { false })
     let code: Option<str> = if twin { pausing(name, given) } else { match native(c.w, name) { .Some(x) => .Some(x.to_owned()), .None => .None } }
     if code is .Some(code) {
         if code.starts_with("+") {
             append_text(mut c, m, g, args[0], Js { op: .Raw, text: code[1..code.len()].clone(), fixed: true, kids: values }, mut out)?
+            return
+        }
+        if code.starts_with("=") {
+            replace_text(mut c, m, g, args[0], js_named(.Raw, code[1..code.len()].clone(), []), mut out)?
             return
         }
         if values.len() > 0 && key_rule(c, m, g, name, sig, evidence)? is .Some(rule) { values[0] = js_rt("by", [values[0].clone(), rule.0.clone(), rule.1.clone()]) }
@@ -559,6 +573,19 @@ priv fn call_named(mut c: Low, m: Member, g: Body, dst: blood.cfg.TempId, name: 
     finish(g, dst, builder, paused(c, pause, call), mut out)
 }
 
+/// An argument JavaScript gets. A function that whoever runs it hands a signal takes no more there than
+/// it says: JavaScript is free to give it more, such as the event.
+priv fn let_go(mut c: Low, m: Member, g: Body, a: blood.cfg.Arg) -> Js fails { Refused } {
+    let x = pass(mut c, m, g, a, false)?
+    let blood.TyNode.Closure { params, .. } = ty_node(g.cfg, arg_ty(g, a)) else { return x }
+    let l = arg_local(g.cfg, a, 0) ?? return x
+    let takes = if l < m.graphs[c.at].header.param_count { c.through is .Waits && (!(m.sig.node is .Fn) || halts(fact_of(c.w.facts, m.name), l.to_u64())) } else {
+        (m.held[c.at].lookup(l) ?? []).any { id => c.w.facts.halted.contains(block_key(m, c.at, id)) && closure_fact(c, m, id).waits is .Some }
+    }
+    if !takes { return x }
+    let given = [js_var(c.fresh("", .Hidden)) for _ in params]
+    js_node(.Arrow, [js_node(.Params, given.clone()), js_node(.Seq, [js_node(.Return, [js_call(x, given)])])])
+}
 /// The JavaScript a binding stands for.
 priv fn bound_call(mut c: Low, m: Member, g: Body, name: str, b: Binding, sig: blood.Sig, args: Vec<blood.cfg.Arg>, mut out: Vec<Js>) -> Js fails { Refused } {
     let blood.SigNode.Fn { params, .. } = sig.node else { fail Refused { text: "calls `$name`, which is not a function" } }
@@ -568,7 +595,8 @@ priv fn bound_call(mut c: Low, m: Member, g: Body, name: str, b: Binding, sig: b
     match b.mark {
         .Wasm => js_named(.Import, "$WASM$text\ndefault", [])
         .Import | .Construct | .Value | .Expr | .Effect => {
-            let values = [pass(mut c, m, g, args[i], false)? for i in rest]
+            // The runtime hands the block of a stream its signal.
+            let values = [if is_stream(b) { pass(mut c, m, g, args[i], false)? } else { let_go(mut c, m, g, args[i])? } for i in rest]
             match b.mark {
                 .Value => from
                 .Construct => { let call = js_call(from, values); call.text = "new"; call.fixed = true; call }

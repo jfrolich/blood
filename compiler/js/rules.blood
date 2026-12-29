@@ -44,13 +44,20 @@ pub struct Fact {
     yields: Option<Vec<str>> = .None
     /// Whether it may run in a task that can be stopped, and so takes the signal that stops it.
     stops: bool = false
+    /// Per parameter: whether it runs that function in such a task, and so hands it the signal.
+    halts: Vec<bool> = []
     /// While a function is read, how the functions given to it pause.
     through: Pause = .Never
 }
 pub fn Fact.pause(f: Fact) -> Pause { if f.yields is .Some { .Yields } else if f.waits is .Some { .Waits } else { .Never } }
 /// What is known of every function of the project, by name. `none` is for one this build did not
 /// load, which is one of `std`: it computes, and runs what it is given at once.
-pub struct Facts { known: Map<str, Fact>, none: Fact = Fact {} }
+pub struct Facts {
+    known: Map<str, Fact>
+    none: Fact = Fact {}
+    /// The functions written in place that may run in a task that can be stopped, by `block_key`.
+    halted: Set<str> = Set.new()
+}
 /// The name `members` has no entry for: operation `i` of a service or a trait, whoever implements it.
 pub fn op_key(owner: str, i: u32) -> str { "$owner#$i" }
 
@@ -122,6 +129,7 @@ pub fn callee_name(m: Member, callee: blood.Callee) -> view str from { m } {
 }
 priv fn fact_of(facts: Facts, name: str) -> view Fact from { facts } { if facts.known.get_view_str(name) is .Some(f) { f } else { facts.none } }
 priv fn runs_now(f: Fact, i: u64) -> bool { f.now.get_cloned(i) ?? true }
+priv fn halts(f: Fact, i: u64) -> bool { f.halts.get_cloned(i) ?? false }
 priv fn keeps(f: Fact, i: u64) -> bool { f.kept.get_cloned(i) ?? false }
 
 /// React hooks that run the function they are given after the render, or to read a store.
@@ -243,7 +251,7 @@ pub fn facts_of(members: Map<str, Member>) -> Facts {
             if users.get_view_str(p.key[0..std.text.find(p.key, "#") ?? p.key.len()]) is .Some(who) { for u in who.view_of() { due[u] = !parts[u].fixed } }
         }
     }
-    find_stops(members, parts, mut facts)
+    find_stops(members, parts, users, mut facts)
     facts
 }
 
@@ -373,6 +381,8 @@ priv fn walk_call(m: Member, root: blood.cfg.Cfg, g: blood.cfg.Cfg, at: u64, hel
             if !(to.kind is .Component) && to.waits is .Some(path) && !later && f.waits is .None { f.waits = .Some(via(name.to_owned(), path)) }
             if to.yields is .Some(path) && !later && f.yields is .None { f.yields = .Some(via(name.to_owned(), path)) }
             if std_waits(name) { note(mut f.waits, later, [name.to_owned()]) }
+            // What `std` does with a service, such as the random numbers of `std.rand.below`.
+            if callee is .Slot { slot } && name.starts_with("std.") { for service in needed(m, name, m.env.sig_view(m.env.slot[slot.to_u64()].to_u64())) { if service != TASKS { note(mut f.acts, later, [name.to_owned()]) } } }
         }
     }
     if !later && f.acts is .None { for e in evidence { if impl_acts(m, g, facts, e) is .Some(path) { note(mut f.acts, later, path) } } }

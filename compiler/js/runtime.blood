@@ -199,6 +199,9 @@ export const copyItems = (to, at_, from, start, count) => {
 };
 export const tryPush = (xs, x) => { xs.push(x); return { $$: "Ok", value: undefined }; };
 export const zero = (xs) => { xs.fill(0); };
+export const wipe = (xs) => { xs.fill(0); xs.length = 0; };
+let ids = 0;
+export const nextId = () => ++ids;
 
 // SIMD vectors: a list with an item per lane, which nothing changes.
 export const lanes = (f, a, b) => (Array.isArray(a) ? a : splat(a, b.length)).map((x, i) => f(x, Array.isArray(b) ? b[i] : b));
@@ -882,8 +885,8 @@ export const leavable = (it) => {
 const Generating = Object.getPrototypeOf(function* () {}).constructor;
 /** Runs a function that may be a generator. */
 export const run = function* (f, ...args) { return f instanceof Generating ? yield* f(...args) : f(...args); };
-/** Runs a function that may give a promise, for `waited`. */
-export const ask = function* (f, ...args) { return yield f(...args); };
+/** How `waited` runs a function that may give a promise, in the task `signal` stops. */
+export const asking = (signal) => function* (f, ...args) { return live(signal, yield f(...args, signal)); };
 /** Runs a generator that yields promises, and gives it what they give. */
 export const waited = async (steps) => {
   let got = steps.next();
@@ -894,7 +897,7 @@ export const waited = async (steps) => {
   }
   return got.value;
 };
-// `std` functions given one that waits or yields. `call` is `ask` or `run`.
+// `std` functions given one that waits or yields. `call` is `run` or an `asking`.
 export const sortByKeyWith = function* (call, xs, key, compare) {
   if (xs.length < 2) return;
   const keys = [];

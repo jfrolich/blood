@@ -109,6 +109,25 @@ priv fn is_made(x: Js, earlier: Vec<Js>) -> bool {
         _ => false
     }
 }
+/// Refuses a component that shows another inside a layer whose `let` holds something: a render makes
+/// that anew, so it would forget what it kept.
+pub fn check_layers(n: Js) fails { Refused } {
+    let made: Vec<Js> = []
+    makes_in(n, mut made)
+    if forgets(n, false, made) is .Some(layer) { fail Refused { text: "shows a component inside `provide { $layer }`, and every render would start what that layer keeps in a `let` anew; provide it once, around `create_root`" } }
+}
+priv fn makes_in(n: Js, mut out: Vec<Js>) {
+    if n.op is .Set | .Const | .Let && n.kids.len() > 0 { out.push(js_set(n.id, n.kids[0].clone())) }
+    if n.op is .Unpack { out.push(n.clone()) }
+    for k in n.kids { makes_in(k, mut out) }
+}
+priv fn forgets(n: Js, given: bool, made: Vec<Js>) -> Option<str> {
+    if given && n.op is .Call && n.text == LAYER { for i in 1..n.kids.len() { if i <= 32 && n.id >> (i - 1).to_u32() & 1 == 1 && !(n.kids[i].op is .Concat) && is_made(n.kids[i], made) { return .Some(n.kids[0].text.clone()) } } }
+    // A handler runs once for each event.
+    if n.op is .Arrow && given { return .None }
+    for k in n.kids { if forgets(k, given || n.op is .Field && n.text.starts_with("$$"), made) is .Some(x) { break .Some(x) } } else { .None }
+}
+
 /// `useEffectEvent` gives a function that always sees the latest values, and React wants it
 /// left out of the list.
 priv fn is_event(v: u32, earlier: Vec<Js>) -> bool {

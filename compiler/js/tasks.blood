@@ -378,42 +378,68 @@ pub fn arms_stop(m: Member, g: blood.cfg.Cfg, closures: Vec<blood.cfg.CfgClosure
     } else { false }
 }
 
-/// Finds every function a stopped task may be in, from the tasks and effects down.
-pub fn find_stops(members: Map<str, Member>, parts: Vec<Part>, mut facts: Facts) {
+/// A function written in place: the definition it is in, which of its graphs, and its number there.
+priv fn block_key(m: Member, at: u64, id: u64) -> str { "${m.name} $at $id" }
+/// What one reading of a part finds.
+priv struct Stopping { names: Vec<str> = [], halts: Vec<bool> = [], blocks: Vec<str> = [] }
+
+/// Finds every function a stopped task may be in, from the tasks and effects down. A function that
+/// is given to another runs in the other's task, so whoever runs it hands it the signal.
+pub fn find_stops(members: Map<str, Member>, parts: Vec<Part>, users: Map<str, Vec<u64>>, mut facts: Facts) {
     let at = Map.new<str, Vec<u64>>()
     for i in 0..parts.len() { at.push_entry(parts[i].key.clone(), i) }
-    let found: Vec<str> = []
-    // An operation counts its body alone, and any other member only its own.
-    for p in parts { stops_in(members, p, false, facts, mut found) }
-    while found.try_pop() is .Some(name) {
-        let .Some(old) = facts.known.get_view_str(name) else { continue }
-        if old.stops { continue }
-        let f = old.to_owned()
-        f.stops = true
-        facts.known.insert(name.clone(), f)
-        for i in at.lookup(name) ?? [] { stops_in(members, parts[i], true, facts, mut found) }
+    let work = [i for i in 0..parts.len()]
+    while work.try_pop() is .Some(i) {
+        let p = parts[i]
+        let old = fact_of(facts, p.key).to_owned()
+        let found = Stopping { halts: if old.halts.len() == 0 { Vec.filled(old.now.len(), false) } else { old.halts.clone() } }
+        stops_in(members, p, old.stops, facts, mut found)
+        for b in found.blocks { let _ = facts.halted.insert(b.clone()) }
+        if found.halts.contains(true) && found.halts != old.halts {
+            old.halts = found.halts.clone()
+            facts.known.insert(p.key.clone(), old)
+            work.append_move(users.lookup(p.key[0..std.text.find(p.key, "#") ?? p.key.len()]) ?? [])
+        }
+        for name in found.names {
+            let .Some(known) = facts.known.get_view_str(name) else { continue }
+            if known.stops { continue }
+            let f = known.to_owned()
+            f.stops = true
+            facts.known.insert(name.clone(), f)
+            work.append_move(at.lookup(name) ?? [])
+        }
     }
 }
-priv fn stops_in(members: Map<str, Member>, p: Part, on: bool, facts: Facts, mut found: Vec<str>) {
+/// An operation counts its body alone, and any other member only its own.
+priv fn stops_in(members: Map<str, Member>, p: Part, on: bool, facts: Facts, mut found: Stopping) {
     let .Some(m) = members.get_view_str(p.owner) else { return }
     for i in p.from..p.to {
         if i >= m.graphs.len() || p.key == m.name && i < m.ops { continue }
-        spread(m, m.graphs[i], m.graphs[i], m.held[i], facts, on, mut found)
+        spread(m, i, m.graphs[i], facts, on, mut found)
     }
 }
-priv fn spread(m: Member, root: blood.cfg.Cfg, g: blood.cfg.Cfg, held: Map<u32, Vec<u64>>, facts: Facts, on: bool, mut found: Vec<str>) {
+priv fn spread(m: Member, at: u64, g: blood.cfg.Cfg, facts: Facts, on: bool, mut found: Stopping) {
+    let root = m.graphs[at]
     let arms = on || arms_stop(m, g, root.closures.rows)
-    for op in g.ops.rows {
-        let .Call { callee, args, .. } = op else { continue }
+    for k in 0..g.ops.rows.len() {
+        let .Call { callee, args, .. } = g.ops.rows[k] else { continue }
         let name = called(m, callee)
         let to = fact_of(facts, name)
-        if on && !name.is_empty() { found.push(name.clone()) }
-        if callee is .Local { local } { for id in held.lookup(local) ?? [] { spread(m, root, root.closures.rows[id].body, held, facts, on, mut found) } }
+        if on && !name.is_empty() { found.names.push(name.clone()) }
+        if callee is .Local { local } {
+            if on && local.to_u64() < found.halts.len() { found.halts[local.to_u64()] = true }
+            for id in m.held[at].lookup(local) ?? [] { spread_block(m, at, id, facts, on, mut found) }
+        }
         for i in 0..args.len() {
-            let on_arm = if tasks_op(m, op).is_some() { arms } else if to.binding is .Some(b) && (is_effect(b) || is_stream(b)) { true } else { on && runs_now(to, i) }
-            for id in given_closures(g, held, args[i]) { spread(m, root, root.closures.rows[id].body, held, facts, on_arm, mut found) }
+            let on_arm = if tasks_op(m, g.ops.rows[k]).is_some() { arms } else if to.binding is .Some(b) && (is_effect(b) || is_stream(b)) { true } else { on && runs_now(to, i) || halts(to, i) }
+            for id in given_closures(g, m.held[at], args[i]) { spread_block(m, at, id, facts, on_arm, mut found) }
+            if on_arm && arg_local(g, args[i], k) is .Some(l) && l.to_u64() < found.halts.len() { found.halts[l.to_u64()] = true }
         }
     }
+}
+priv fn spread_block(m: Member, at: u64, id: u64, facts: Facts, on: bool, mut found: Stopping) {
+    if on { found.blocks.push(block_key(m, at, id)) }
+    spread(m, at, m.graphs[at].closures.rows[id].body, facts, on, mut found)
 }
 /// The name the facts know a callee by.
 pub fn called(m: Member, callee: blood.Callee) -> str {
@@ -484,10 +510,15 @@ priv fn closure_code(mut c: Low, m: Member, g: Body, dst: blood.cfg.TempId, id: 
     let yields = fate is .Generator || does.yields is .Some
     let (signal, stops, through) = (c.signal, c.stops, c.through)
     if fate is .Now {
+        // The task that runs it stops it, which may be one that this function's own doesn't know.
+        let own: Option<u32> = if waits is .Some && c.w.facts.halted.contains(block_key(m, c.at, blood.Ordinal.index(id))) { .Some(c.fresh("signal", .Param)) } else { .None }
+        if own is .Some { c.signal = own }
         // JavaScript may leave a generator at any `yield`, and nothing else in one stops.
-        c.stops = stops || yields
+        c.stops = stops || yields || own.is_some()
         let f = function_of(mut c, m, cl.body, cl.params, .None)?
+        c.signal = signal
         c.stops = stops
+        if own is .Some(s) { f.kids[0].kids.push(js_var(s)) }
         if yields { f.text = GENERATOR }
         return f
     }
@@ -601,7 +632,8 @@ priv fn provider(c: Low, m: Member, g: Body, id: blood.EvidenceId, args: Vec<Js>
             let name = row_label(m, .Some(row)) ?? ""
             let blood.SigNode.Layer { state, services, .. } = m.env.sig_view(row.to_u64()).node else { fail Refused { text: "uses the layer `$name` in a way JavaScript output does not know" } }
             let parts: Vec<Js> = []
-            for _ in state { parts.push(args[next].clone()); next += 1 }
+            let lets: u32 = 0
+            for f in state { if !f.name.starts_with("param ") && parts.len() < 32 { lets = lets | 1u32 << parts.len().to_u32() }; parts.push(args[next].clone()); next += 1 }
             for i in inner { if provider(c, m, g, i, args, mut next)? is .Some(x) { parts.push(x) } }
             if (services.any { s => (row_label(m, blood.sig_walk(m.env, row, s, 0)) ?? "") == TASKS }) {
                 if !is_std(name) { fail Refused { text: "provides `$TASKS` with `$name`, and JavaScript runs its own tasks" } }
@@ -611,6 +643,7 @@ priv fn provider(c: Low, m: Member, g: Body, id: blood.EvidenceId, args: Vec<Js>
             if parts.len() == 0 { return .Some(def) }
             let made = js_call(def, parts)
             made.text = LAYER
+            made.id = lets
             made.fixed = true
             .Some(made)
         }
