@@ -19,8 +19,8 @@ priv fn choice(f: model.Filter) -> Choice {
 }
 
 /// A hook is a function named `use_..` that needs `react.Render`.
-priv fn use_title(text: str) needs { react.Render } {
-    react.use_effect { => js.set_title(text) }
+priv fn use_title(text: str) needs { react.Render, js.Page } {
+    react.use_effect { => js.Page.set_title(text) }
 }
 
 pub struct RowProps { todo: model.Todo, on_toggle: js.Fn<fn() -> ()> }
@@ -48,7 +48,7 @@ priv fn footer(mut u: react.Ui, todos: Vec<model.Todo>, set_todos: react.Set<Vec
     }
 }
 
-pub fn app() -> react.Element needs { react.Render } {
+pub fn app() -> react.Element needs { react.Render, js.Page } {
     let (todos, set_todos) = react.use_state(model.add(model.add([], "Write a compiler"), "Render a list"))
     let (draft, set_draft) = react.use_state("")
     let (filter, set_filter) = react.use_state(model.Filter.All)
@@ -83,6 +83,8 @@ pub fn app() -> react.Element needs { react.Render } {
 
 /// Starts the page in the element with this id. The web page calls it.
 pub fn start(id: str) {
-    let .Some(at) = js.node_by_id(id) else { return }
-    provide { react.Mount } { react.create_root(at).render(react.html { u => u.mount(app) }) }
+    provide { react.Mount, js.Browser } {
+        let .Some(at) = js.Page.node_by_id(id) else { return }
+        react.create_root(at).render(react.html { u => u.mount(app) })
+    }
 }

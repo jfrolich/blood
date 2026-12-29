@@ -1,8 +1,8 @@
 namespace tour.fixed.impure
 
-priv fn greeting() -> str { if js.now() % 2.0 < 1.0 { "Hello" } else { "Hi" } }
+priv fn greeting() -> str needs { std.sys.Clock } { if std.sys.Clock.wall().ns % 2_000_000 < 1_000_000 { "Hello" } else { "Hi" } }
 
-pub fn hello() -> react.Element needs { react.Render } {
+pub fn hello() -> react.Element needs { react.Render, std.sys.Clock } {
     let (text, set_text) = react.use_state("")
     react.use_effect { => set_text.to(greeting()) }
     react.html { u => u.p(text) }

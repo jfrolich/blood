@@ -198,6 +198,32 @@ pub fn default(p: PageProps) -> react.Element needs { react.Server } {
 A component that `needs { Api }` gets the service from the component that shows it, down from the one
 that has `provide { Api = Server("/api") } { .. }`. Another layer in its place is a test double.
 
+The time, random numbers, requests and storage are services too. Shared code only says what it needs, and
+each program provides its own layers:
+
+| Service | In a page, Node or Bun | Native | In a test |
+|---|---|---|---|
+| `std.sys.Clock` | `js.Clock` | `std.sys.Clock.Live` | `std.sys.Clock.Test` |
+| `std.sys.Random` | `js.Random` | `std.sys.Random.Live` | `std.sys.Random.Fixed` |
+| `http.Client` | `http.web.Fetch` | `http.Client.Host` | `http.Client.Stub` |
+| `storage.Store` | `storage.web.Local` in a page, `storage.dir.Files(dir)` in Node or Bun | `storage.dir.Files(dir)` | `storage.Store.Memory` |
+| `js.Page`: the title and the elements | `js.Page.Live` | none | your own |
+
+`js.Browser` is `js.Clock`, `js.Random` and `js.Page.Live` in one. Any function may provide these layers, also
+a component. Provide them once, where the page starts:
+
+```blood
+pub fn start() {
+    provide { react.Mount, js.Browser, http.web.Fetch, storage.web.Local } {
+        let .Some(at) = js.Page.node_by_id("root") else { return }
+        react.create_root(at).render(react.html { u => u.mount(app) })
+    }
+}
+```
+
+A layer that keeps something in a `let`, such as `storage.Store.Memory`, belongs there: a component would start
+it anew on every render, so the build refuses that.
+
 [`remote`](../remote/README.md) makes the layer for a service that runs on a server or in a Wasm module.
 
 ## What the build checks

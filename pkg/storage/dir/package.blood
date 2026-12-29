@@ -1,0 +1,11 @@
+/// `storage.dir`: keeps the texts of `storage` in a directory, one file for each.
+Package {
+    name: "storage.dir"
+    src: "."
+    caps: [.Fs]
+    deps: [Dep { name: "storage" }]
+    batches: [
+        Batch { name: "storage.dir", include: ["pkg/storage/dir/*.blood"], exclude: ["pkg/storage/dir/*_tests.blood"] }
+        Batch { name: "storage.dir-tests", marks: [.Test, .Leaf], include: ["pkg/storage/dir/*_tests.blood"] }
+    ]
+}

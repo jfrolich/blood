@@ -2,4 +2,4 @@
 /// browser doesn't load React's server renderer.
 namespace tour.html
 
-pub fn html() -> str { provide { react.Mount } { react.render_to_string(react.html { u => u.strict { u => u.mount(tour.page) } }) } }
+pub fn html() -> str { provide { react.Mount, js.Browser } { react.render_to_string(react.html { u => u.strict { u => u.mount(tour.page) } }) } }

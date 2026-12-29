@@ -200,6 +200,10 @@ Call `socket.next(deadline)` until streams complete; match replies by stream ID.
 - Frames are at most 16 KiB; field blocks permit 64 KiB compressed and decoded including HPACK overhead, 128 fields and 64 continuations; `Hpack` decoder: 4 KiB dynamic table and RFC 7541 Huffman; `Hpack` encoder: static indices and uncompressed never-indexed literals with a zero-sized dynamic table.
 - Push is disabled; no HTTP/1.1 Upgrade to h2c, CONNECT tunnel, priority tree or automatic fallback; gRPC framing/metadata/compression live outside `pkg/http`; no transparent content decompression.
 
+## In a browser, Node or Bun
+
+Code that says `needs { http.Client }` also builds with `blood build --emit js`. There `provide { http.web.Fetch }`, from the package `http.web`, answers it with JavaScript's `fetch`. The browser follows redirects and handles cookies itself, and leaves out headers a page may not set. A page that only ever runs in JavaScript can call `js.fetch` instead, without `pkg/http`.
+
 ## TLS 1.3, package shape and tests
 
 TLS 1.3 comes from `pkg/tls` and `pkg/tls/io`, used by `ClientFetch`, `HttpStream` (via `http.Tls`/`http.tls.Live`), `H2Socket`, `http.accept_tls` and `BoundServer.run_tls`/`run_tls_on_signals`; `http.TlsNone` omits native TLS. `pkg/http` declares `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` and depends on `schedule`, `tls` and `tls.io`. Explore with `blood map pkg/http` / `blood show <sym>`.

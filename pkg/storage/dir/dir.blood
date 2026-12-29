@@ -1,0 +1,39 @@
+/// Texts in a directory, for native programs, Node and Bun.
+namespace storage.dir
+
+/// Keeps each text in a file of `dir`, which the first `set` makes. A text is written beside the old one
+/// and then takes its place, so a crash leaves one or the other. A key may be any text: its bytes other
+/// than small letters, digits, `-` and `_` are written as `%2f`, so that no key leaves the directory and
+/// `a` and `A` stay apart where files ignore case.
+pub layer Files(dir: str): storage.Store needs { std.sys.Fs } {
+    fn get(key: str) -> Option<str> fails { storage.Error } {
+        try { .Some(std.sys.Fs.read_text(file_of(dir, key))?) } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .None
+            std.sys.IoError { kind, path } => fail lost(std.sys.IoError { kind, path })
+            std.Malformed { at } => fail storage.Error.Unavailable { detail: "`$key` isn't text: byte $at is not UTF-8" }
+        }
+    }
+    fn set(key: str, text: str) fails { storage.Error } {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write(file_of(dir, key), std.bytes.of_str(text))?
+        } catch { e => fail lost(e) }
+    }
+    fn remove(key: str) fails { storage.Error } {
+        // A text that isn't there is as good as removed.
+        try { std.sys.Fs.remove(file_of(dir, key))? } catch { e => if !(e.kind is .NotFound) { fail lost(e) } }
+    }
+}
+priv fn lost(e: std.sys.IoError) -> storage.Error {
+    if e.kind is .Other { code } && code == std.os.ENOSPC { .Full } else { .Unavailable { detail: "$e" } }
+}
+/// `_` before the name, so that an empty key has one too.
+priv fn file_of(dir: str, key: str) -> str {
+    let out = "$dir/_"
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '_' { out.push_byte(b) } else { out.push("%"); out.push(hex(b / 16)); out.push(hex(b % 16)) }
+    }
+    out
+}
+priv fn hex(n: u8) -> str { "0123456789abcdef"[n.to_u64()..n.to_u64() + 1] }

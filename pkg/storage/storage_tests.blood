@@ -1,0 +1,16 @@
+/// `storage.Store.Memory`, the layer a test of other code provides.
+namespace storage.tests
+
+test "a store keeps, replaces and forgets texts, and each provide starts empty" {
+    provide { storage.Store.Memory } {
+        assert storage.Store.get("a")? == .None
+        storage.Store.set("a", "1")?
+        storage.Store.set("", "no name")?
+        storage.Store.set("a", "2")?
+        assert storage.Store.get("a")? == .Some("2") && storage.Store.get("")? == .Some("no name")
+        storage.Store.remove("a")?
+        storage.Store.remove("a")?
+        assert storage.Store.get("a")? == .None
+    }
+    provide { storage.Store.Memory } { assert storage.Store.get("")? == .None }
+}

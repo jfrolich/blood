@@ -122,7 +122,7 @@ priv fn start_here() -> react.Element needs { react.Render } {
     }
 }
 
-pub fn page() -> react.Element needs { react.Render } {
+pub fn page() -> react.Element needs { react.Render, js.Page, std.sys.Clock, std.sys.Random } {
     react.html { u =>
         u.main_area { u =>
             u.mount(hero)
@@ -184,6 +184,8 @@ pub fn page() -> react.Element needs { react.Render } {
 
 /// Takes over the HTML in the element with this id. `web/src/main.js` calls it.
 pub fn start(id: str) {
-    let .Some(at) = js.node_by_id(id) else { return }
-    provide { react.Mount } { let _ = react.hydrate_root(at, react.html { u => u.strict { u => u.mount(page) } }) }
+    provide { react.Mount, js.Browser } {
+        let .Some(at) = js.Page.node_by_id(id) else { return }
+        let _ = react.hydrate_root(at, react.html { u => u.strict { u => u.mount(page) } })
+    }
 }

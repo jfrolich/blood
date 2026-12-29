@@ -32,7 +32,7 @@ pub fn square(p: SquareProps) -> react.Element needs { react.Render } {
 /// `React.memo`: drawn again only when a prop is a different object.
 priv fn kept() -> react.Component<SquareProps> needs { react.Render } { js.once { => react.memo(square) } }
 
-pub fn grid() -> react.Element needs { react.Render } {
+pub fn grid() -> react.Element needs { react.Render, js.Page, std.sys.Random } {
     let (at, set_at) = react.use_state(0u64)
     let (cells, set_cells) = react.use_state_from { => [Cell { id, hits: 0 } for id in 1..1001u32] }
     let (count, set_count) = react.use_state<Option<u64>>(.None)
@@ -46,14 +46,14 @@ pub fn grid() -> react.Element needs { react.Render } {
         let _ = cells.len()
         let ids = take_drawn()
         if ids.is_empty() || ids.len() == 1000 && count is .None && !cells.any({ c => c.hits > 0 }) { return }
-        for id in ids { if js.node_by_id("cell-$id") is .Some(n) { flash(n) } }
+        for id in ids { if js.Page.node_by_id("cell-$id") is .Some(n) { flash(n) } }
         set_count.to(.Some(ids.len()))
     }
     react.html { u =>
         u.show(tour.parts.tabs, tour.parts.TabsProps { label: "How the list changes", names: [".clone()", "Copy everything"], at, on_pick: js.on { i => { set_at.to(i); mode.set(i); set_count.to(.None) } } })
         u.div(class_name: "stage") { u =>
             u.div(class_name: "actions") { u =>
-                u.button("Change one", r#type: "button", on_click: react.on { _ => hit.send((js.random() * 1000.0).to_u32() + 1) })
+                u.button("Change one", r#type: "button", on_click: react.on { _ => hit.send((std.rand.below(1000) ?? 0).to_u32() + 1) })
                 u.p(match count { .None => "Or press a cell. There are 1,000, all in one list.", .Some(n) => if n == 1000 { "React drew all 1,000 cells again." } else { "React drew $n of 1,000 cells again." } }, class_name: "said", role: "status")
             }
             u.div(class_name: "grid") { u =>

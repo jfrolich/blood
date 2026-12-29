@@ -1,0 +1,35 @@
+/// Small texts kept by name. Code says `needs { storage.Store }`, and the program picks where they
+/// are kept: `storage.dir.Files` in a directory, `storage.web.Local` in a browser, and
+/// [[Store.Memory]] nowhere, for a test.
+///
+/// ```blood
+/// pub fn save_draft(text: str) needs { storage.Store } fails { storage.Error } {
+///     storage.Store.set("draft", text)?
+/// }
+/// ```
+namespace storage
+
+pub service Store {
+    /// The text kept as `key`, or `None` when there is none.
+    fn get(key: str) -> Option<str> fails { Error }
+    /// Keeps `text` as `key`, in place of what was there.
+    fn set(key: str, text: str) fails { Error }
+    /// Forgets `key`. One that isn't there is fine.
+    fn remove(key: str) fails { Error }
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// There is no room for the text.
+    Full,
+    /// The place can't be read or written, such as in a browser that blocks storage.
+    Unavailable { detail: str },
+}
+
+/// Keeps texts as long as its `provide` lasts.
+pub layer Store.Memory: Store {
+    let kept: std.sync.Mutex<Map<str, str>> = std.sync.Mutex.new(Map.new<str, str>())
+    fn get(key: str) -> Option<str> fails { Error } { std.sync.Mutex.with(kept, |mut m: Map<str, str>| -> Option<str> { m.get_cloned(key) }) }
+    fn set(key: str, text: str) fails { Error } { std.sync.Mutex.with(kept, |mut m: Map<str, str>| -> () { m.insert(key.clone(), text.clone()) }) }
+    fn remove(key: str) fails { Error } { std.sync.Mutex.with(kept, |mut m: Map<str, str>| -> () { let _ = m.remove(key) }) }
+}

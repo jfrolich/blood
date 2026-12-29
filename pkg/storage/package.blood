@@ -1,0 +1,10 @@
+/// `storage`: small texts kept by name, such as settings or a draft, wherever the program runs.
+Package {
+    name: "storage"
+    src: "."
+    caps: []
+    batches: [
+        Batch { name: "storage", include: ["pkg/storage/*.blood"], exclude: ["pkg/storage/*_tests.blood"] }
+        Batch { name: "storage-tests", marks: [.Test, .Leaf], include: ["pkg/storage/*_tests.blood"] }
+    ]
+}

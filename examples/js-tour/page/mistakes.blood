@@ -22,7 +22,7 @@ pub const REACT: [Mistake; 8] = [
 ]
 
 pub struct FixedProps { file: str }
-priv fn fixed(p: FixedProps) -> react.Element needs { react.Render } {
+priv fn fixed(p: FixedProps) -> react.Element needs { react.Render, std.sys.Clock } {
     react.html { u =>
         match p.file {
             "condition" => u.show(tour.fixed.condition.name, tour.fixed.condition.NameProps { known: true })
@@ -50,7 +50,7 @@ pub fn said(all: str, file: str) -> str {
 }
 
 pub struct MistakesProps { mistakes: Vec<Mistake> }
-pub fn mistakes(p: MistakesProps) -> react.Element needs { react.Render } {
+pub fn mistakes(p: MistakesProps) -> react.Element needs { react.Render, std.sys.Clock } {
     let (at, set_at) = react.use_state(0u64)
     let (mended, set_mended) = react.use_state(false)
     let m = p.mistakes[at]

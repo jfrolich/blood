@@ -1,21 +1,14 @@
-/// What every browser gives a page: elements, listeners, timers and storage.
+/// What every browser gives a page: elements, listeners, timers and requests.
 namespace js
 
 /// Writes a line to the console. A component may, although React can render it twice.
 pub fn log(s: str) { expr("console.log(#0)", pure: true) }
-/// Milliseconds since 1970.
-pub fn now() -> f64 { expr("Date.now()") }
-/// A number from 0 up to 1.
-pub fn random() -> f64 { expr("Math.random()") }
 
-/// An element of the page, or the window or document itself.
+/// An element of the page, or the window or document itself. Code gets its first one from [[Page]],
+/// an event or a ref.
 @derive(Copy)
 pub struct Node { priv raw: u32 }
 
-pub fn window() -> Node { expr("window") }
-pub fn document() -> Node { expr("document") }
-/// The element with this id, or nothing.
-pub fn node_by_id(id: str) -> Option<Node> { expr("(document.getElementById(#0) ?? undefined)") }
 /// The first element inside this one that a CSS selector matches.
 pub fn Node.find(n: Node, selector: str) -> Option<Node> { expr("(#0.querySelector(#1) ?? undefined)") }
 pub fn Node.contains(n: Node, other: Node) -> bool { expr("#0.contains(#1)") }
@@ -46,6 +39,9 @@ pub fn Node.listen(n: Node, event: str, f: (Value) -> ()) -> Fn<fn() -> ()> { ex
 pub fn after(ms: u32, f: () -> ()) -> Fn<fn() -> ()> { expr("((ms, f) => { const timer = setTimeout(f, ms); return () => clearTimeout(timer); })(#0, #1)") }
 pub fn every(ms: u32, f: () -> ()) -> Fn<fn() -> ()> { expr("((ms, f) => { const timer = setInterval(f, ms); return () => clearInterval(timer); })(#0, #1)") }
 
+// Requests as JavaScript makes them. Code that also runs elsewhere, or is tested without a server,
+// needs `http.Client` instead, which `http.web.Fetch` gives a page.
+
 /// What a server answered.
 @derive(Copy)
 pub struct Response { priv raw: u32 }
@@ -63,9 +59,3 @@ pub fn Response.body(r: Response) -> Stream<Bytes> { expr("(#0.body ?? [])", pur
 pub fn Response.parts(r: Response) -> Stream<str> { expr("(#0.body?.pipeThrough(new TextDecoderStream()) ?? [])", pure: true) }
 /// The answer read as JSON. Nothing checks that it has the shape of a `T`.
 pub fn Response.json<T>(r: Response) -> T needs { std.tasks.Tasks } fails { Error } { expr("#0.json()", wait: true) }
-
-pub fn set_title(s: str) { expr("document.title = #0") }
-/// Text the browser keeps for this site.
-pub fn stored(key: str) -> Option<str> { expr("(localStorage.getItem(#0) ?? undefined)") }
-pub fn store(key: str, value: str) { expr("localStorage.setItem(#0, #1)") }
-pub fn forget(key: str) { expr("localStorage.removeItem(#0)") }

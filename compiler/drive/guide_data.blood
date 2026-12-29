@@ -426,9 +426,9 @@ Blood's own packages. With a released compiler, `blood pkg add csv` fetches the 
 
 - `brotli`: decodes Brotli
 - `lz4` (early): LZ4 blocks and frames
-- `snappy` (early): Snappy blocks and frames
+- `snappy` (early): Snappy
 - `tar`: tar archives (USTAR, PAX and GNU)
-- `xz` (early): XZ and LZMA2
+- `xz` (early): XZ, LZMA2
 - `zip`: ZIP archives
 
 Gzip, Deflate and Zstandard are in `std.compress`.
@@ -440,6 +440,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `pg`: a PostgreSQL client
 - `redis` (early): a Redis client
 - `sql`, `sql.sqlite`, `sql.pg`: one interface for SQL databases, on `bsqlite` or `pg`
+- `storage`, `storage.dir`, `storage.web` (early): settings
 
 ## Networking
 
@@ -447,6 +448,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `http`: HTTP/1.1 and HTTP/2 clients and servers, routing, SSE and WebSockets
 - `http.h3` (early): HTTP/3 over `quic`
 - `http.tls`: HTTPS for `http` clients
+- `http.web` (early): on `fetch`
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
@@ -454,12 +456,12 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 ## Text and search
 
-- `ansi`: finds terminal control sequences in text
+- `ansi`: finds terminal control sequences
 - `diff`: diffs, patches and three-way merges
 - `fuzzy`: scored fuzzy matching for pickers
 - `grammar`: constrains model output to a JSON Schema, regex or EBNF grammar
 - `regex`: regular expressions
-- `syntax`: a fast lexer for highlighting ten languages
+- `syntax`: highlights ten languages
 - `tree_sitter`: runs Tree-sitter grammars, with incremental edits
 
 ## Collections and numbers
@@ -499,7 +501,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `vt`: a terminal emulator without a window
 - `pty`: starts programs in a pseudo-terminal
 - `js`, `js.bind`, `react` (early): npm and React (`--emit js`)
-- `remote`, `remote.wasm`, `remote.web`, `remote.server` (early): calls Wasm or a server
+- `remote`, `remote.wasm`, `remote.web`, `remote.server` (early): Wasm and server calls
 - `ui.inbox`, `ui.inbox.darwin`: bring background results to the UI thread
 - `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`: the parts `ui` and `tui` are built from
 
@@ -507,12 +509,12 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 - `audio`, `audio.sfx`: sound synthesis, scores and ready-made effects
 - `color`: color spaces, corrections and `.cube` LUTs
-- `ffv1` (early): reads and writes FFV1 lossless video frames
-- `flac` (early): reads and writes FLAC audio
-- `gpu`: building blocks for GPU hosts, with a simulator for tests
+- `ffv1` (early): lossless FFV1 video frames
+- `flac` (early): FLAC audio
+- `gpu`: building blocks for GPU hosts, with a simulator
 - `image`, `image.cabi`: decodes, resizes and encodes images, also from C and WebAssembly
 - `materials`: twenty OpenPBR materials and procedural surfaces
-- `motion`: springs, easing curves and sequences
+- `motion`: springs, easings and sequences
 - `noise`: seeded procedural noise
 - `shader`: WGSL fragment shaders that also run on the CPU
 - `svg`: parses SVG and draws it on the CPU
