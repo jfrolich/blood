@@ -4,7 +4,7 @@ namespace tour.explorer
 /// `file` is the path of the source without `.blood`.
 pub struct Example { name: str, file: str, note: str }
 
-pub const LANGUAGE: [Example; 13] = [
+pub const LANGUAGE: [Example; 14] = [
     Example { name: "functions", file: "language/functions", note: "Structs are plain objects and functions are plain functions. Blood knows that `price` is a whole number, so the total stops when it no longer fits." }
     Example { name: "enums", file: "language/enums", note: "A case is an object with a tag, or just its name when it holds nothing. `match` becomes `if`, and has to cover every case." }
     Example { name: "failures", file: "language/failures", note: "A function says what it can fail with, and its caller has to handle that or pass it on. In JavaScript a failure is an `Error` with the value in it." }
@@ -12,6 +12,7 @@ pub const LANGUAGE: [Example; 13] = [
     Example { name: "copies", file: "language/copies", note: "`.clone()` costs nothing until something changes, and then copies only the parts on the way there. The rest stays the same object." }
     Example { name: "traits", file: "language/generics", note: "One generic function for every type with a place. What the type can do arrives as an extra argument, `placed`." }
     Example { name: "services", file: "language/services", note: "A function that needs the clock says so and gets it as an argument. A test gives it another clock, without mocking a module." }
+    Example { name: "page and native", file: "language/shared", note: "`visit` runs in this page and in a native program. Each brings its own clock and storage. Random numbers and HTTP requests work the same way. The terminal shows what a native binary and Node printed when this page was built." }
     Example { name: "async", file: "language/waiting", note: "Blood has no `await`. The build knows which calls wait and prints `async` and `await` there. If one request fails, `all` stops the other." }
     Example { name: "cleanup", file: "language/cleanup", note: "`defer` runs when a function is left, also when its task is stopped while it waits. Here the second request loses the race, never answers, and still closes." }
     Example { name: "generators", file: "language/generators", note: "The block stops at `give` until the next item is wanted, so a list without an end is fine. JavaScript gets an ordinary iterable." }
@@ -45,6 +46,7 @@ priv fn demo(p: DemoProps) -> react.Element needs { react.Render } {
             "language/copies" => u.mount(tour.runs.seats)
             "language/generics" => u.mount(tour.runs.near)
             "language/services" => u.mount(tour.runs.greet)
+            "language/shared" => u.mount(tour.runs.visits)
             "language/waiting" => u.mount(tour.runs.years)
             "language/cleanup" => u.mount(tour.runs.first)
             "language/generators" => u.mount(tour.runs.primes)

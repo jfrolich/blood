@@ -89,6 +89,15 @@ pub fn greet() -> react.Element needs { react.Render } {
     }
 }
 
+pub fn visits() -> react.Element needs { react.Render } {
+    let (said, set_said) = react.use_state("")
+    react.html { u =>
+        u.button("Visit", on_click: react.on { _ => set_said.to(tour.language.shared.in_page()) })
+        u.p(if said.is_empty() { "This browser remembers how often you visited, also after a reload." } else { said }, role: "status")
+        u.pre(tour.code.file("visited.txt"), class_name: "terminal", tab_index: 0, aria_label: "The native program and Node")
+    }
+}
+
 pub fn years() -> react.Element needs { react.Render } {
     let (said, set_said) = react.use_state("")
     react.html { u =>

@@ -1,0 +1,24 @@
+/// One function for a page, a native program and Node.
+namespace tour.language.shared
+
+/// Says what it needs, not where that comes from.
+pub fn visit() -> str needs { std.sys.Clock, storage.Store } fails { storage.Error } {
+    let n = (std.num.parse_u32(storage.Store.get("visits")? ?? "0") ?? 0) + 1
+    storage.Store.set("visits", "$n")?
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    "Visit $n, at ${now[11..16]} UTC."
+}
+
+/// The browser's clock, and its storage for this site.
+pub fn in_page() -> str {
+    provide { js.Clock, storage.web.Local } { try { visit()? } catch { e => "Not counted: $e" } }
+}
+
+/// The machine's clock, and a folder. Runs as a native program and in Node.
+pub fn main() -> u8 {
+    provide { std.sys.Host, storage.dir.Files("counted") } {
+        let said = try { visit()? } catch { e => "Not counted: $e" }
+        std.sys.Stdio.write_out("$said\n") ?? ()
+        0
+    }
+}

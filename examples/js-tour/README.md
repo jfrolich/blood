@@ -20,7 +20,7 @@ From the repository root, with a compiler that has `--emit js`, and Node:
 blood build tour --emit js -o examples/js-tour/web/target/js
 cd examples/js-tour/web
 npm install
-npm run refuse   # keeps what the build says of each mistake; BLOOD names another compiler
+npm run refuse   # keeps what the build says of each mistake and what the programs print; BLOOD names another compiler
 npm run build    # bundles, and writes the page into index.html
 npm run serve    # the page and its server on http://localhost:8787
 ```

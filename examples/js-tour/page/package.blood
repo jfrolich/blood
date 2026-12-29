@@ -2,5 +2,5 @@
 Package {
     name: "tour"
     src: "."
-    deps: [Dep { name: "js" }, Dep { name: "react" }, Dep { name: "remote" }, Dep { name: "remote.web" }, Dep { name: "tour_words" }]
+    deps: [Dep { name: "js" }, Dep { name: "react" }, Dep { name: "remote" }, Dep { name: "remote.web" }, Dep { name: "storage" }, Dep { name: "storage.dir", caps: [.Fs] }, Dep { name: "storage.web" }, Dep { name: "tour_words" }]
 }

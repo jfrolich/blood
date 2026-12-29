@@ -15,7 +15,7 @@ const sources = () => {
   add("../native", "native/", /\.blood$/);
   add("../broken/app", "broken/", /\.blood$/);
   add("target/js/tour", "", /^((idioms|language)\/.*\.jsx?(\.map)?|language\/(enums|failures)\.d\.ts|(wait|grid|places)\.jsx)$/);
-  add("target", "", /^(refused|ran)\.txt$/);
+  add("target", "", /^(refused|ran|visited)\.txt$/);
   add("src", "", /^caller\.ts$/);
   for (const path in found) {
     // A map holds its source too, which is here already.
