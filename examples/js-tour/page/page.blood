@@ -113,7 +113,6 @@ pub fn page() -> react.Element needs { react.Render, js.Page, std.sys.Clock, std
                 "An effect is what a function does besides giving a result: read a clock, send a request, fail. In Blood its type says so."
                 "`needs` lists the services it uses, and `fails` what can go wrong. A function that leaves one out *doesn't build*."
                 "`provide` picks the version of a service, called a layer: one for the browser, one for a native program, one for a test. The function stays the same."
-                "React's `useEffect` is something else. It has its own example under React."
             ] })
             u.show(tour.parts.band, tour.parts.BandProps { id: "mistakes", title: "What doesn't build", body: react.html { u => u.show(tour.mistakes.mistakes, tour.mistakes.MistakesProps { mistakes: tour.mistakes.LANGUAGE.to_vec() }) }, notes: [
                 "The checks are those of native Blood: types, ownership, and what a function can fail with."
