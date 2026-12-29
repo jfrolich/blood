@@ -33,7 +33,7 @@ pub fn square(p: SquareProps) -> react.Element needs { react.Render } {
 priv fn kept() -> react.Component<SquareProps> needs { react.Render } { js.once { => react.memo(square) } }
 
 pub fn grid() -> react.Element needs { react.Render } {
-    let (at, set_at) = react.use_value(0u64)
+    let (at, set_at) = react.use_state(0u64)
     let (cells, set_cells) = react.use_state_from { => [Cell { id, hits: 0 } for id in 1..1001u32] }
     let (count, set_count) = react.use_state<Option<u64>>(.None)
     // Kept in a ref, so that another tab doesn't give every cell a new callback.
@@ -54,10 +54,10 @@ pub fn grid() -> react.Element needs { react.Render } {
         u.div(class_name: "stage") { u =>
             u.div(class_name: "actions") { u =>
                 u.button("Change one", r#type: "button", on_click: react.on { _ => hit.send((js.random() * 1000.0).to_u32() + 1) })
-                u.p(match count.to_owned() { .None => "Or press a cell. There are 1,000, all in one list.", .Some(n) => if n == 1000 { "React drew all 1,000 cells again." } else { "React drew $n of 1,000 cells again." } }, class_name: "said", role: "status")
+                u.p(match count { .None => "Or press a cell. There are 1,000, all in one list.", .Some(n) => if n == 1000 { "React drew all 1,000 cells again." } else { "React drew $n of 1,000 cells again." } }, class_name: "said", role: "status")
             }
             u.div(class_name: "grid") { u =>
-                for c in cells.view_of() { u.draw(kept(), SquareProps { cell: c.clone(), on_hit: hit }, "${c.id}") }
+                for c in cells { u.draw(kept(), SquareProps { cell: c.clone(), on_hit: hit }, "${c.id}") }
             }
         }
         u.show(tour.parts.source, tour.parts.SourceProps { blood: [("grid.blood", if at == 0 { "fn touch(" } else { "fn rebuild(" })], js: [("grid.jsx", if at == 0 { "function touch(" } else { "function rebuild(" })] }, "$at")

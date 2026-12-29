@@ -54,7 +54,7 @@ pub fn tabs(p: TabsProps) -> react.Element needs { react.Render } {
 pub struct SourceProps { blood: Vec<(str, str)>, js: Vec<(str, str)> }
 /// Blood of this page, and the JavaScript it became.
 pub fn source(p: SourceProps) -> react.Element needs { react.Render } {
-    let (side, set_side) = react.use_value(0u64)
+    let (side, set_side) = react.use_state(0u64)
     react.html { u =>
         u.div(class_name: "source") { u =>
             u.show(tabs, TabsProps { label: "Language", names: ["Blood", "What it prints"], at: side, on_pick: js.on { i => set_side.to(i) } })

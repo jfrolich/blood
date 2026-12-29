@@ -16,7 +16,7 @@ pub fn fact(p: FactProps) -> react.Element needs { react.Render } {
 }
 
 pub fn planets() -> react.Element needs { react.Render } {
-    let (asked, set_asked) = react.use_value<Option<js.Promise<Planet>>>(.None)
+    let (asked, set_asked) = react.use_state<Option<js.Promise<Planet>>>(.None)
     react.html { u =>
         u.suspense(react.Fallback { fallback: react.html { u => u.p("Asking...") } }) { u =>
             if asked is .Some(planet) { u.show(fact, FactProps { planet }) }

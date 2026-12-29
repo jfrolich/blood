@@ -12,7 +12,7 @@ pub const LANGUAGE: [Mistake; 4] = [
 ]
 pub const REACT: [Mistake; 8] = [
     Mistake { name: "Early return", file: "condition", line: 7, fix: "Call the hook first, then decide." }
-    Mistake { name: "Changed state", file: "state", line: 8, fix: "State is a view, so nothing can change it in place. `.to_owned()` gives a copy to change." }
+    Mistake { name: "Changed state", file: "state", line: 8, fix: "React does not notice a change in place, so the page would stay the same. `update` makes the next state from the latest one." }
     Mistake { name: "Missing key", file: "key", line: 8, fix: "Name each row, so React can follow it when the list changes." }
     Mistake { name: "Clock in a render", file: "impure", line: 6, fix: "The build looks through `greeting` and finds the clock. An effect may read it." }
     Mistake { name: "Fetch in a render", file: "wait", line: 9, fix: "Fetch in an effect. React stops the request when the component goes away." }
@@ -51,8 +51,8 @@ pub fn said(all: str, file: str) -> str {
 
 pub struct MistakesProps { mistakes: Vec<Mistake> }
 pub fn mistakes(p: MistakesProps) -> react.Element needs { react.Render } {
-    let (at, set_at) = react.use_value(0u64)
-    let (mended, set_mended) = react.use_value(false)
+    let (at, set_at) = react.use_state(0u64)
+    let (mended, set_mended) = react.use_state(false)
     let m = p.mistakes[at]
     react.html { u =>
         u.show(tour.parts.tabs, tour.parts.TabsProps { label: "Mistakes", names: [d.name.clone() for d in p.mistakes], at, on_pick: js.on { n => { set_at.to(n); set_mended.to(false) } } })

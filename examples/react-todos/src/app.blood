@@ -26,7 +26,7 @@ priv fn use_title(text: str) needs { react.Render } {
 pub struct RowProps { todo: model.Todo, on_toggle: js.Fn<fn() -> ()> }
 
 pub fn row(p: RowProps) -> react.Element needs { react.Render } {
-    let (hot, set_hot) = react.use_value(false)
+    let (hot, set_hot) = react.use_state(false)
     react.html { u =>
         u.li(class_name: if p.todo.done { "row done" } else { "row" }) { u =>
             u.label { u =>
@@ -51,7 +51,7 @@ priv fn footer(mut u: react.Ui, todos: Vec<model.Todo>, set_todos: react.Set<Vec
 pub fn app() -> react.Element needs { react.Render } {
     let (todos, set_todos) = react.use_state(model.add(model.add([], "Write a compiler"), "Render a list"))
     let (draft, set_draft) = react.use_state("")
-    let (filter, set_filter) = react.use_value(model.Filter.All)
+    let (filter, set_filter) = react.use_state(model.Filter.All)
     use_title(model.summary(todos))
     react.html { u =>
         u.main_area { u =>
@@ -61,7 +61,7 @@ pub fn app() -> react.Element needs { react.Render } {
                 set_todos.to(model.add(todos, draft))
                 set_draft.to("")
             }) { u =>
-                u.input(value: draft.to_owned(), placeholder: "What next?", aria_label: "New todo", on_change: react.on { e => set_draft.to(e.value()) })
+                u.input(value: draft.clone(), placeholder: "What next?", aria_label: "New todo", on_change: react.on { e => set_draft.to(e.value()) })
                 u.button("Add", disabled: draft.trim().is_empty())
             }
             select(mut u,
@@ -70,7 +70,7 @@ pub fn app() -> react.Element needs { react.Render } {
                 on_change: js.on { c => set_filter.to(c.value) },
             )
             u.ul { u =>
-                for t in todos.view_of() {
+                for t in todos {
                     if filter.keeps(t) {
                         u.show(row, RowProps { todo: t.clone(), on_toggle: js.on_done { => set_todos.update { ts => model.toggle(ts, t.id) } } }, "${t.id}")
                     }

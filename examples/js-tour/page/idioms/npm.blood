@@ -13,7 +13,7 @@ pub struct SelectProps {
 pub fn select(mut u: react.Ui, props: SelectProps) { react.component("react-select", "default") }
 
 pub fn picker() -> react.Element needs { react.Render } {
-    let (moons, set_moons) = react.use_value(0u32)
+    let (moons, set_moons) = react.use_state(0u32)
     react.html { u =>
         select(mut u, aria_label: "Planet", class_name_prefix: "rs", placeholder: "Pick a planet",
             options: [

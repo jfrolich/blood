@@ -1,7 +1,7 @@
 namespace tour.fixed.local
 
 pub fn counter() -> react.Element needs { react.Render } {
-    let (count, set_count) = react.use_value(0u32)
+    let (count, set_count) = react.use_state(0u32)
     react.html { u =>
         u.button("Add one, $count so far", on_click: react.on { _ => set_count.to(count + 1) })
     }

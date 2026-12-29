@@ -11,10 +11,10 @@ priv fn first() -> Vec<Task> {
 
 pub fn tasks() -> react.Element needs { react.Render } {
     let (tasks, set_tasks) = react.use_state(first())
-    let (hide, set_hide) = react.use_value(false)
+    let (hide, set_hide) = react.use_state(false)
     react.html { u =>
         u.ul { u =>
-            for t in tasks.view_of() {
+            for t in tasks {
                 if hide && t.done { continue }
                 u.li(key: "${t.id}") { u =>
                     u.label { u =>

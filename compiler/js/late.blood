@@ -1,6 +1,6 @@
 /// Refuses to change a value after React has it. JSX and hooks keep the object they are given and
 /// may read it later, so a change after that shows in one place and not in another. The order
-/// counts: a list may be filled and then shown.
+/// counts: a list may be filled and then shown. What a hook gives, such as a state, React has from the start.
 namespace blood.js;
 
 /// Follows one body of a component, a hook or a function that draws, from its first block on.
@@ -69,6 +69,25 @@ priv fn arg_origins(m: Member, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.Op
 }
 priv fn takes(conventions: Vec<blood.Binder>, i: u64) -> bool { i < conventions.len() && conventions[i] is .Move }
 
+/// Whether a temp is what a hook gave, looks at it, or has it as a part, without a local in between.
+priv fn from_hook(m: Member, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.OpId>>, facts: Facts, t: blood.cfg.TempId, fuel: u64) -> bool {
+    if fuel == 0 || is_value(m, g, g.temp_ty(t)) { return false }
+    let .Some(at) = makers[blood.Ordinal.index(t)] else {
+        for op in g.ops.rows { if op is .Fill { dst, src } && g.places.rows[blood.Ordinal.index(dst)].root is .Temp { temp } && temp == t && src != t && from_hook(m, g, makers, facts, src, fuel - 1) { return true } }
+        return false
+    }
+    match g.ops.rows[blood.Ordinal.index(at)] {
+        .Read { site, .. } => place_from_hook(m, g, makers, facts, g.uses.rows[blood.Ordinal.index(site)].place, fuel - 1)
+        .Make { parts, .. } => parts.any { p => from_hook(m, g, makers, facts, p, fuel - 1) }
+        .Call { callee, .. } => fact_of(facts, called(m, callee)).kind is .Hook | .Use
+        _ => false
+    }
+}
+priv fn place_from_hook(m: Member, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.OpId>>, facts: Facts, p: blood.cfg.PlaceId, fuel: u64) -> bool {
+    let place = g.places.rows[blood.Ordinal.index(p)]
+    !is_value(m, g, place.ty) && place.root is .Temp { temp } && from_hook(m, g, makers, facts, temp, fuel)
+}
+
 /// Runs a body on what React holds when it starts, by local, and says what it holds after.
 priv fn follow(m: Member, root: blood.cfg.Cfg, g: blood.cfg.Cfg, held: Map<u32, Vec<u64>>, facts: Facts, from: Vec<Vec<u32>>, before: Vec<bool>) -> Vec<bool> fails { Refused } {
     let makers = makers_of(g)
@@ -103,13 +122,13 @@ priv fn step(m: Member, root: blood.cfg.Cfg, g: blood.cfg.Cfg, makers: Vec<Optio
         .Bind { local, site } => {
             let u = g.uses.rows[blood.Ordinal.index(site)]
             untouched(m, g, u, has)?
-            has[blood.Ordinal.index(local)] = any_held(has, place_origins(m, g, makers, u.place, FUEL))
+            has[blood.Ordinal.index(local)] = any_held(has, place_origins(m, g, makers, u.place, FUEL)) || place_from_hook(m, g, makers, facts, u.place, FUEL)
         }
         .Fill { dst, src } => {
             let to = g.places.rows[blood.Ordinal.index(dst)]
             let .Local { local } = to.root else { return }
             let l = blood.Ordinal.index(local)
-            let on = any_held(has, origins(m, g, makers, src, FUEL))
+            let on = any_held(has, origins(m, g, makers, src, FUEL)) || from_hook(m, g, makers, facts, src, FUEL)
             // A new value for a variable leaves the old one alone, but one lent to this function is written over.
             if has[l] && (to.steps.len() > 0 || g.locals.rows[l].binder is .Mut) { fail late(m, g, l) }
             has[l] = on
@@ -138,7 +157,10 @@ priv fn step(m: Member, root: blood.cfg.Cfg, g: blood.cfg.Cfg, makers: Vec<Optio
                 if to.kind is .Hook && is_lent(g, args[i]) && given.len() > 0 { fail Refused { text: "lends the hook `$name` ${local_name(m, g, given[0].to_u64())} to change, and a hook may only read what it is given; return the new value from it" } }
                 if react { if !is_lent(g, args[i]) { for l in given { give_to_react(from, l, mut has) } }; continue }
                 // A function may change what it takes for itself.
-                if takes(conventions, i) && !(to.binding is .Some) && !(args.any { a => is_lent(g, a) }) { for l in given { if has[l.to_u64()] { fail late(m, g, l.to_u64()) } } }
+                if takes(conventions, i) && !(to.binding is .Some) && !(args.any { a => is_lent(g, a) }) {
+                    for l in given { if has[l.to_u64()] { fail late(m, g, l.to_u64()) } }
+                    if args[i] is .Temp { temp } && from_hook(m, g, makers, facts, temp, FUEL) { fail held_already("the result of a hook") }
+                }
             }
             if !react { goes_into(m, g, makers, args, mut has) }
         }
@@ -180,6 +202,7 @@ priv fn local_name(m: Member, g: blood.cfg.Cfg, l: u64) -> str {
     let name = if g.locals.rows[l].pres_local is .Some(k) { m.locals.get_cloned(k.to_u64()) ?? "" } else { "" }
     if name.is_empty() { "a value" } else { "`$name`" }
 }
-priv fn late(m: Member, g: blood.cfg.Cfg, l: u64) -> Refused {
-    Refused { text: "may change ${local_name(m, g, l)} after JSX or a hook got it, and React may read it again later; change it before that, or change a `.clone()`" }
+priv fn late(m: Member, g: blood.cfg.Cfg, l: u64) -> Refused { held_already(local_name(m, g, l)) }
+priv fn held_already(what: str) -> Refused {
+    Refused { text: "may change $what, which React already has and may read again; change it before JSX or a hook gets it, or change a `.clone()`" }
 }

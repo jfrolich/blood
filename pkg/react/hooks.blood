@@ -12,20 +12,19 @@ pub fn Set.to<T>(s: Set<T>, move v: T) { js.expr("#0(#1)") }
 /// Computes the next state from the latest one, for several changes before a render.
 pub fn Set.update<T>(s: Set<T>, f: (T) -> T) { js.expr("#0(#1)") }
 
-/// A state and the way to change it. The state is a view: `.to_owned()` copies it, edit the copy, and give
-/// that to `Set.to`, since React only renders again for a new value.
-pub fn use_state<T>(move init: T) -> (view T, Set<T>) needs { Hooks } { js.import("react", "useState") }
+/// A state and the way to change it. The state is what this render shows, and changing it in place doesn't
+/// build, since React only renders again for a new value: give one to `Set.to`, or make it from the latest
+/// state with `Set.update`.
+pub fn use_state<T>(move init: T) -> (T, Set<T>) needs { Hooks } { js.import("react", "useState") }
 /// A state whose first value takes work: `init` runs on the first render only.
-pub fn use_state_from<T>(init: () -> T) -> (view T, Set<T>) needs { Hooks } { js.import("react", "useState") }
-/// A state that is a plain value, such as a number, a flag or an enum, read without a clone.
-pub fn use_value<T: Copy>(init: T) -> (T, Set<T>) needs { Hooks } { js.import("react", "useState") }
+pub fn use_state_from<T>(init: () -> T) -> (T, Set<T>) needs { Hooks } { js.import("react", "useState") }
 
 /// Sends a message to a reducer.
 @derive(Copy)
 pub struct Dispatch<M> { priv raw: u32 }
 pub fn Dispatch.send<M>(d: Dispatch<M>, move m: M) { js.expr("#0(#1)") }
 /// A state that changes by messages: `step` is a function that gives the next state.
-pub fn use_reducer<S, M>(step: (S, M) -> S, move init: S) -> (view S, Dispatch<M>) needs { Hooks } { js.import("react", "useReducer") }
+pub fn use_reducer<S, M>(step: (S, M) -> S, move init: S) -> (S, Dispatch<M>) needs { Hooks } { js.import("react", "useReducer") }
 
 /// The state to show while a change is on its way, and the way to set it.
 pub fn use_optimistic<T: Copy>(now: T) -> (T, Set<T>) needs { Hooks } { js.import("react", "useOptimistic") }
@@ -103,7 +102,7 @@ pub fn use_deferred_value<T: Copy>(v: T) -> T needs { Hooks } { js.import("react
 /// A state that changes by an action, which gets the state and what was sent, and may wait. The
 /// flag says whether one is running. Give the function to a form's `action`, or call it in a
 /// transition.
-pub fn use_action_state<S, P>(step: |S, P| -> S, move init: S) -> (view S, js.Fn<fn(P) -> ()>, bool) needs { Hooks } { js.import("react", "useActionState") }
+pub fn use_action_state<S, P>(step: |S, P| -> S, move init: S) -> (S, js.Fn<fn(P) -> ()>, bool) needs { Hooks } { js.import("react", "useActionState") }
 
 /// Whether the form around the component is being sent.
 @derive(Copy)

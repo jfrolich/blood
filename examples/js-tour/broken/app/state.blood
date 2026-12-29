@@ -6,7 +6,6 @@ pub fn names() -> react.Element needs { react.Render } {
         u.p(std.text.join(names, ", "))
         u.button("Add", on_click: react.on { _ =>
             names.push("Grace")
-            set_names.to(names)
         })
     }
 }

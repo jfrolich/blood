@@ -3,7 +3,7 @@ namespace tour.idioms.state
 pub struct CounterProps { start: u32, label: str }
 
 pub fn counter(p: CounterProps) -> react.Element needs { react.Render } {
-    let (count, set_count) = react.use_value(p.start)
+    let (count, set_count) = react.use_state(p.start)
     react.html { u =>
         u.p("${p.label}: $count")
         if count > 9 { u.strong("That is a lot.") }

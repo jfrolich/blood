@@ -10,6 +10,6 @@ pub fn sign_up() -> react.Element needs { react.Render } {
             u.input(name: "name", placeholder: "Your name", aria_label: "Your name")
             u.button("Join", disabled: busy)
         }
-        u.p(if busy { "Sending..." } else { said.to_owned() })
+        u.p(if busy { "Sending..." } else { said.clone() })
     }
 }

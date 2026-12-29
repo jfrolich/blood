@@ -58,11 +58,11 @@ priv fn use_latest(lanes: react.Set<Vec<Lane>>, id: u64, say: react.Set<str>) ne
 }
 
 pub fn waiting() -> react.Element needs { react.Render } {
-    let (at, set_at) = react.use_value(0u64)
+    let (at, set_at) = react.use_state(0u64)
     let (lanes, set_lanes) = react.use_state<Vec<Lane>>([])
     let (said, set_said) = react.use_state("")
-    let (picked, set_picked) = react.use_value(0u64)
-    let (now, set_now) = react.use_value(0.0f64)
+    let (picked, set_picked) = react.use_state(0u64)
+    let (now, set_now) = react.use_state(0.0f64)
     use_latest(set_lanes, picked, set_said)
     let running = lanes.any { l => l.end == .Running }
     react.use_effect_undo { => if running { js.every(16) { => set_now.to(clock()) } } else { js.on_done { => () } } }
@@ -88,8 +88,8 @@ pub fn waiting() -> react.Element needs { react.Render } {
                     }
                 } else { u.button("Run", r#type: "button", disabled: running, on_click: play) }
             }
-            u.show(chart, ChartProps { lanes: lanes.to_owned(), now })
-            u.p(if said.is_empty() { if running { "Waiting" } else { "Each bar is a real request to this page's server." } } else { said.to_owned() }, class_name: "said", role: "status")
+            u.show(chart, ChartProps { lanes: lanes.clone(), now })
+            u.p(if said.is_empty() { if running { "Waiting" } else { "Each bar is a real request to this page's server." } } else { said.clone() }, class_name: "said", role: "status")
         }
         u.show(tour.parts.source, tour.parts.SourceProps { blood: [("wait.blood", blood.clone())], js: [("wait.jsx", js_.clone())] }, "$at")
     }

@@ -1,8 +1,8 @@
 namespace tour.idioms.effect
 
 pub fn metronome() -> react.Element needs { react.Render } {
-    let (bpm, set_bpm) = react.use_value(90u32)
-    let (beat, set_beat) = react.use_value(0u32)
+    let (bpm, set_bpm) = react.use_state(90u32)
+    let (beat, set_beat) = react.use_state(0u32)
 
     // The build writes the dependency list: `[bpm, setBeat]`.
     react.use_effect_undo { =>

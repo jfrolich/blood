@@ -10,7 +10,7 @@ namespace app
 pub struct CounterProps { start: u32, label: str }
 
 pub fn counter(p: CounterProps) -> react.Element needs { react.Render } {
-    let (count, set_count) = react.use_value(p.start)
+    let (count, set_count) = react.use_state(p.start)
     react.html { u =>
         u.p("${p.label}: $count")
         if count > 9 { u.strong("That is a lot") }
@@ -40,6 +40,27 @@ code can use it, and a source map, so the browser's debugger and error traces sh
 
 [`examples/react-todos`](../../examples/react-todos/README.md) is a whole app with a bundler setup.
 `blood map pkg/react --docs` lists the elements, attributes, events and hooks.
+
+## State
+
+The variable holds what this render shows, so changing it in place doesn't build. The setter changes the
+state:
+
+```blood
+let (names, set_names) = react.use_state<Vec<str>>([])
+let (count, set_count) = react.use_state(0u32)
+
+set_count.to(5)                         // another value
+set_count.update { prev => prev + 1 }   // a value made from the latest one
+set_names.update { prev =>
+    let next = prev.clone()
+    next.push("Ada")
+    next
+}
+```
+
+`update` sees the changes made just before it, so two in a row both count. A clone shares what you don't
+change, so the other items of a list stay the same objects and `React.memo` skips them.
 
 ## Binding npm
 
@@ -168,7 +189,7 @@ namespace; the other way around does not compile.
 ```blood
 pub fn default(p: PageProps) -> react.Element needs { react.Server } {
     let releases = load_releases()
-    react.html { u => for r in releases.view_of() { u.show(release, ReleaseProps { release: r.clone() }, r.tag) } }
+    react.html { u => for r in releases { u.show(release, ReleaseProps { release: r.clone() }, r.tag) } }
 }
 ```
 

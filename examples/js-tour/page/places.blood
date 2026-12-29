@@ -34,7 +34,7 @@ pub fn count(p: CountProps) -> react.Element needs { react.Render, tour_words.Wo
     }
     react.html { u =>
         u.ol(class_name: "hits") { u =>
-            for h in hits.view_of() {
+            for h in hits {
                 u.li(key: h.word.clone(), style: react.Style {}.with("--part", "${h.count * 100 / hits[0].count}%")) { u => u.span(h.word); u.span("${h.count}") }
             }
         }
@@ -57,13 +57,13 @@ pub fn placed(p: PlacedProps) -> react.Element needs { react.Render } {
 }
 
 pub fn places() -> react.Element needs { react.Render } {
-    let (at, set_at) = react.use_value(0u64)
+    let (at, set_at) = react.use_state(0u64)
     let (text, set_text) = react.use_state("the build checks both ends of the wire, so the page and the server agree on every type that crosses it")
     react.html { u =>
         u.show(tour.parts.tabs, tour.parts.TabsProps { label: "Where it runs", names: ["In JavaScript", "In Wasm", "On the server"], at, on_pick: js.on { i => set_at.to(i) } })
         u.div(class_name: "stage") { u =>
-            u.textarea(aria_label: "Text to count", rows: 3, value: text.to_owned(), on_change: react.on { e => set_text.to(e.value()) })
-            u.show(placed, PlacedProps { place: match at { 0 => .Here, 1 => .Wasm, _ => .Server }, text: text.to_owned() }, "$at")
+            u.textarea(aria_label: "Text to count", rows: 3, value: text.clone(), on_change: react.on { e => set_text.to(e.value()) })
+            u.show(placed, PlacedProps { place: match at { 0 => .Here, 1 => .Wasm, _ => .Server }, text: text.clone() }, "$at")
         }
         u.show(tour.parts.source, tour.parts.SourceProps { blood: [("words/words.blood", "pub service Words"), ("places.blood", "fn placed(")], js: [("places.jsx", "function Placed(")] })
     }

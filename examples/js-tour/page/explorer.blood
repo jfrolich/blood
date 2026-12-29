@@ -70,9 +70,9 @@ priv fn demo(p: DemoProps) -> react.Element needs { react.Render } {
 pub struct ExplorerProps { label: str, examples: Vec<Example>, ends: str }
 
 pub fn explorer(p: ExplorerProps) -> react.Element needs { react.Render } {
-    let (at, set_at) = react.use_value(0u64)
-    let (blood_line, set_blood_line) = react.use_value(0u64)
-    let (js_line, set_js_line) = react.use_value(0u64)
+    let (at, set_at) = react.use_state(0u64)
+    let (blood_line, set_blood_line) = react.use_state(0u64)
+    let (js_line, set_js_line) = react.use_state(0u64)
     let i = p.examples[at]
     let name = i.file[(std.text.find(i.file, "/") ?? 0) + 1..i.file.len()].clone()
     let blood = tour.code.file("${i.file}.blood")

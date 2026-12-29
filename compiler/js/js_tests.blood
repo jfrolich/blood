@@ -53,6 +53,11 @@ pub fn next(n: u32) -> u32 { n + 1 }
 pub struct Item { id: u32, title: str }
 pub fn view(mut u: Ui, p: Item) { tag("view") }
 pub fn use_item(p: Item) -> u32 needs { Hooks } { p.id }
+pub fn use_state() -> (Item, u32) needs { Hooks } { (Item { id: 1, title: "x" }, 0) }
+pub fn use_one() -> Item needs { Hooks } { Item { id: 1, title: "x" } }
+pub struct Box { item: Item }
+pub fn copy_of(i: Item) -> Item { Item { id: i.id, title: i.title.clone() } }
+pub fn renamed(move i: Item) -> Item { i.id = 2; i }
 
 """
 priv fn component(body: str) -> str fails { blood.Rejected, blood.Unsupported } {
@@ -285,14 +290,26 @@ test "js: a value changes before React gets it, not after" {
     let before = component("$item i.id = props.id; let _ = use_item(i); html { u => view(mut u, i) }")?
     assert before.contains("export function Card(props)")
     let shown = component("$item let first = html { u => view(mut u, i) }; i.id = 2; first")?
-    assert shown.contains("may change `i` after JSX or a hook got it")
+    assert shown.contains("may change `i`, which React already has")
     let hooked = component("$item let _ = use_item(i); i.id = 2; html { u => view(mut u, i) }")?
-    assert hooked.contains("may change `i` after JSX or a hook got it")
+    assert hooked.contains("may change `i`, which React already has")
     // Each turn sees what the one before it showed, unless the turn makes its own.
     assert component("$item html { u => for n in 0..props.id { i.id = n; view(mut u, i) } }")?.contains("may change `i`")
     assert component("html { u => for n in 0..props.id { let i = Item { id: 1, title: props.title.clone() }; i.id = n; li(mut u, Attrs { key: props.title.clone() }) { u => view(mut u, i) } } }")?.contains("export function Card(props)")
     // The new name holds the same object.
     assert component("$item let first = html { u => view(mut u, i) }; let j = i; j.id = 2; first")?.contains("may change `j`")
+}
+
+test "js: what a hook gave can be read and copied, not changed, wherever it goes" {
+    let state: str = "let (i, n) = use_state();"
+    let read = component("$state let j = copy_of(i); j.id = n; html { u => { view(mut u, i); view(mut u, j) } }")?
+    assert read.contains("export function Card(props)")
+    assert component("$state i.id = 2; html { u => p(mut u, \"x\") }")?.contains("may change `i`")
+    assert component("$state let j = i; j.id = 2; html { u => p(mut u, \"x\") }")?.contains("may change `j`")
+    assert component("$state let b = Box { item: i }; b.item.id = 2; html { u => p(mut u, \"x\") }")?.contains("may change `b`")
+    assert component("$state let t = (i, n); t.0.id = 2; html { u => p(mut u, \"x\") }")?.contains("may change `t`")
+    assert component("$state let j = renamed(i); html { u => view(mut u, j) }")?.contains("may change `i`")
+    assert component("let j = renamed(use_one()); html { u => view(mut u, j) }")?.contains("may change the result of a hook")
 }
 
 test "js: a key stays beside props that get a variable of their own" {
