@@ -39,7 +39,7 @@ pub fn row(p: RowProps) -> react.Element needs { react.Render } {
 }
 
 /// A helper that writes children needs no component of its own.
-priv fn footer(mut u: react.Ui, todos: Vec<model.Todo>, set_todos: react.Set<Vec<model.Todo>>) {
+priv fn footer(mut u: react.Ui, todos: Vec<model.Todo>, set_todos: react.Setter<Vec<model.Todo>>) {
     u.footer { u =>
         u.strong(model.summary(todos))
         if model.left(todos) < todos.len() {

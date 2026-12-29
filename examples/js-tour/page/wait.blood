@@ -17,7 +17,7 @@ priv fn close(lanes: Vec<Lane>, id: u64, to: f64, end: End) -> Vec<Lane> {
 }
 
 /// Asks this page's server for a planet, and draws a lane for the request.
-priv fn ask(lanes: react.Set<Vec<Lane>>, id: u64, ms: u32) -> Planet needs { std.tasks.Tasks } fails { js.Error } {
+priv fn ask(lanes: react.Setter<Vec<Lane>>, id: u64, ms: u32) -> Planet needs { std.tasks.Tasks } fails { js.Error } {
     let from = clock()
     let names = ["Mercury", "Venus", "Earth", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune"]
     lanes.update { all =>
@@ -31,17 +31,17 @@ priv fn ask(lanes: react.Set<Vec<Lane>>, id: u64, ms: u32) -> Planet needs { std
     planet
 }
 
-priv fn together(lanes: react.Set<Vec<Lane>>) -> str needs { std.tasks.Tasks } fails { js.Error } {
+priv fn together(lanes: react.Setter<Vec<Lane>>) -> str needs { std.tasks.Tasks } fails { js.Error } {
     let (mars, jupiter) = all { ask(lanes, 4, 900)?, ask(lanes, 5, 1500)? }
     "A year is ${mars.year} days on Mars, and ${jupiter.year} on Jupiter."
 }
 
-priv fn fastest(lanes: react.Set<Vec<Lane>>) -> str needs { std.tasks.Tasks } fails { js.Error } {
+priv fn fastest(lanes: react.Setter<Vec<Lane>>) -> str needs { std.tasks.Tasks } fails { js.Error } {
     let planet = race { ask(lanes, 2, 1600)?, ask(lanes, 3, 700)?, ask(lanes, 6, 1200)? }
     "${planet.name} answered first, so the others were stopped."
 }
 
-priv fn hurried(lanes: react.Set<Vec<Lane>>) -> str needs { std.tasks.Tasks } fails { js.Error } {
+priv fn hurried(lanes: react.Setter<Vec<Lane>>) -> str needs { std.tasks.Tasks } fails { js.Error } {
     try { with_timeout(std.time.millis(1000)) { ask(lanes, 8, 2500)? }.name } catch {
         std.tasks.Timeout => "Neptune took longer than a second, so its request was stopped."
         _ => ?
@@ -49,7 +49,7 @@ priv fn hurried(lanes: react.Set<Vec<Lane>>) -> str needs { std.tasks.Tasks } fa
 }
 
 /// Shows the planet someone picked last.
-priv fn use_latest(lanes: react.Set<Vec<Lane>>, id: u64, say: react.Set<str>) needs { react.Render } {
+priv fn use_latest(lanes: react.Setter<Vec<Lane>>, id: u64, say: react.Setter<str>) needs { react.Render } {
     react.use_effect { =>
         if id == 0 { return }
         let name = try { ask(lanes, id, 1200)?.name.clone() } catch { js.Error { message, .. } => message }

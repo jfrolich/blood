@@ -7,17 +7,17 @@ namespace react
 
 /// Changes a state, which renders the component again.
 @derive(Copy)
-pub struct Set<T> { priv raw: u32 }
-pub fn Set.to<T>(s: Set<T>, move v: T) { js.expr("#0(#1)") }
+pub struct Setter<T> { priv raw: u32 }
+pub fn Setter.to<T>(s: Setter<T>, move v: T) { js.expr("#0(#1)") }
 /// Computes the next state from the latest one, for several changes before a render.
-pub fn Set.update<T>(s: Set<T>, f: (T) -> T) { js.expr("#0(#1)") }
+pub fn Setter.update<T>(s: Setter<T>, f: (T) -> T) { js.expr("#0(#1)") }
 
 /// A state and the way to change it. The state is what this render shows, and changing it in place doesn't
-/// build, since React only renders again for a new value: give one to `Set.to`, or make it from the latest
-/// state with `Set.update`.
-pub fn use_state<T>(move init: T) -> (T, Set<T>) needs { Hooks } { js.import("react", "useState") }
+/// build, since React only renders again for a new value: give one to `Setter.to`, or make it from the latest
+/// state with `Setter.update`.
+pub fn use_state<T>(move init: T) -> (T, Setter<T>) needs { Hooks } { js.import("react", "useState") }
 /// A state whose first value takes work: `init` runs on the first render only.
-pub fn use_state_from<T>(init: () -> T) -> (T, Set<T>) needs { Hooks } { js.import("react", "useState") }
+pub fn use_state_from<T>(init: () -> T) -> (T, Setter<T>) needs { Hooks } { js.import("react", "useState") }
 
 /// Sends a message to a reducer.
 @derive(Copy)
@@ -27,7 +27,7 @@ pub fn Dispatch.send<M>(d: Dispatch<M>, move m: M) { js.expr("#0(#1)") }
 pub fn use_reducer<S, M>(step: (S, M) -> S, move init: S) -> (S, Dispatch<M>) needs { Hooks } { js.import("react", "useReducer") }
 
 /// The state to show while a change is on its way, and the way to set it.
-pub fn use_optimistic<T: Copy>(now: T) -> (T, Set<T>) needs { Hooks } { js.import("react", "useOptimistic") }
+pub fn use_optimistic<T: Copy>(now: T) -> (T, Setter<T>) needs { Hooks } { js.import("react", "useOptimistic") }
 
 // References.
 

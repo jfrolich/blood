@@ -11,7 +11,7 @@ priv const GIVEN: [(str, str); 53] = [
     ("std.Eq", "$$.Eq<#0>"), ("std.Ord", "$$.Ord<#0>"), ("std.Show", "$$.Show<#0>"), ("std.Hash", "$$.Hash<#0>"), ("js.Promise", "Promise<#0>"), ("js.Value", "unknown"), ("js.Text", "string"),
     ("js.Record", "Record<string, #0>"), ("js.Node", "HTMLElement"), ("js.Response", "Response"), ("js.Error", "Error"),
     ("react.Element", "React.ReactNode"), ("react.Component", "React.ComponentType<#0>"), ("react.Context", "React.Context<#0>"),
-    ("react.Set", "React.Dispatch<React.SetStateAction<#0>>"), ("react.Dispatch", "(message: #0) => void"),
+    ("react.Setter", "React.Dispatch<React.SetStateAction<#0>>"), ("react.Dispatch", "(message: #0) => void"),
     ("react.Ref", "React.RefObject<#0>"), ("react.FormData", "FormData"), ("react.Start", "React.TransitionStartFunction"),
     ("react.Attrs", "React.HTMLAttributes<HTMLElement>"), ("react.SvgAttrs", "React.SVGAttributes<SVGElement>"), ("react.Style", "React.CSSProperties"),
     ("react.Event", "#0"), ("react.Plain", "React.SyntheticEvent"), ("react.Mouse", "React.MouseEvent"), ("react.Pointer", "React.PointerEvent"),

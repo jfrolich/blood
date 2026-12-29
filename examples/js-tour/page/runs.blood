@@ -113,7 +113,7 @@ pub fn years() -> react.Element needs { react.Render } {
     }
 }
 
-priv fn tell(told: react.Set<Vec<str>>, line: str) { told.update { all => { let next = all.clone(); next.push(line.clone()); next } } }
+priv fn tell(told: react.Setter<Vec<str>>, line: str) { told.update { all => { let next = all.clone(); next.push(line.clone()); next } } }
 pub fn first() -> react.Element needs { react.Render } {
     let (told, set_told) = react.use_state<Vec<str>>([])
     let (busy, set_busy) = react.use_state(false)
