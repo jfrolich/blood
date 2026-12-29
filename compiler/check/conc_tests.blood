@@ -1010,8 +1010,8 @@ test "a concurrent arm moving a linear or heap outer local rejects with WorkerVi
     ] {
         assert "$src: ${ct_check_task_move_diag(src, "a concurrent arm")?}" == "$src: true"
     }
-    // Any other closure keeps the closure rule.
-    assert ct_crossing_status("namespace t; fn f(move h: t.Handle) -> u64 { with_cb(|x: u64| -> u64 { x + drop_handle(move h) }) }") == "check_unsup:${blood.Feature.Closure.name()}"
+    // Any other callback says that it may run again.
+    assert ct_crossing_status("namespace t; fn f(move h: t.Handle) -> u64 { with_cb(|x: u64| -> u64 { x + drop_handle(move h) }) }") == "check_rej:${blood.Code.LoopMoveCapture.name()}"
 }
 
 

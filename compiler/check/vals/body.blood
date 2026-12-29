@@ -465,7 +465,7 @@ priv fn v_check_moves(env: Env, mut s: State, rerun: bool, snapshot_bits: bool, 
                 let (job, inside) = if conc_arm { ("a concurrent arm", "the arm") } else { ("a `fork` job", "`fork { ... }`") }
                 fail reject(blood.Site.Expr { id: orig }, blood.Code.WorkerViolation, [blood.DiagArg.Word { text: "cannot move a non-copy or linear outer local into $job: borrow it if `Shareable`, or transfer it via a `Channel`, or for `Shared<T>` call `x.share()` inside $inside" }])
             }
-            fail gap(blood.Site.Expr { id: body_origin }, blood.Feature.Closure)
+            fail reject(blood.Site.Expr { id: orig }, blood.Code.LoopMoveCapture, [blood.DiagArg.Word { text: "cannot move an outer local inside a callback, which may run more than once: write `.clone()` on it, or borrow it" }])
         }
     }
     ty_cut_back(mut s, cut)
