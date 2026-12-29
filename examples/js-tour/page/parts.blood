@@ -50,6 +50,27 @@ pub fn tabs(p: TabsProps) -> react.Element needs { react.Render } {
     }
 }
 
+pub struct TableProps { label: str, head: Vec<str>, rows: Vec<Vec<str>> }
+/// A table whose first column names the rows.
+pub fn table(p: TableProps) -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.div(class_name: "scroll", tab_index: 0, role: "region", aria_label: p.label.clone()) { u =>
+            u.table { u =>
+                u.thead { u => u.tr { u => for h in p.head { u.th(key: h.clone(), scope: "col") { u => u.text(h) } } } }
+                u.tbody { u =>
+                    for r in p.rows {
+                        u.tr(key: r[0].clone()) { u =>
+                            for i in 0..r.len() {
+                                if i == 0 { u.th(key: "$i", scope: "row") { u => prose(mut u, r[i]) } } else { u.td(key: "$i") { u => prose(mut u, r[i]) } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Definitions of this page's files, each by its file and how it starts.
 pub struct SourceProps { blood: Vec<(str, str)>, js: Vec<(str, str)> }
 /// Blood of this page, and the JavaScript it became.

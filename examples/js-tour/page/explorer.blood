@@ -23,7 +23,7 @@ pub const LANGUAGE: [Example; 14] = [
 
 pub const REACT: [Example; 11] = [
     Example { name: "state", file: "idioms/state", note: "A function from props to an element is a component. `if` becomes `&&`, and a sum that doesn't fit its type stops instead of going wrong." }
-    Example { name: "effects", file: "idioms/effect", note: "The build writes the dependency list `[bpm, setBeat]` from what the block reads, so nobody forgets one." }
+    Example { name: "use_effect", file: "idioms/effect", note: "React's `useEffect`. The build writes the dependency list `[bpm, setBeat]` from what the block reads, so nobody forgets one." }
     Example { name: "lists", file: "idioms/list", note: "`for` becomes `map`. `toggled` copies only the task it changes, so `React.memo` and React Compiler can skip the others." }
     Example { name: "reducers", file: "idioms/reducer", note: "`match` has to cover every case, and a lamp that is off has no level to read." }
     Example { name: "forms", file: "idioms/form", note: "The action waits for this page's server. Blood has no `await`: the build prints `async` and `await` where they belong." }
@@ -111,4 +111,4 @@ pub fn explorer(p: ExplorerProps) -> react.Element needs { react.Render } {
     }
 }
 /// The file without the line that names its source map.
-priv fn shown(text: str) -> str { text.split("\n//# sourceMappingURL")[0].clone() }
+pub fn shown(text: str) -> str { text.split("\n//# sourceMappingURL")[0].clone() }

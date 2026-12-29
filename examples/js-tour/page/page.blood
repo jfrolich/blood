@@ -31,26 +31,6 @@ priv fn blood_lines() -> u64 {
     n
 }
 
-pub struct TableProps { label: str, head: Vec<str>, rows: Vec<Vec<str>> }
-priv fn table(p: TableProps) -> react.Element needs { react.Render } {
-    react.html { u =>
-        u.div(class_name: "scroll", tab_index: 0, role: "region", aria_label: p.label.clone()) { u =>
-            u.table { u =>
-                u.thead { u => u.tr { u => for h in p.head { u.th(key: h.clone(), scope: "col") { u => u.text(h) } } } }
-                u.tbody { u =>
-                    for r in p.rows {
-                        u.tr(key: r[0].clone()) { u =>
-                            for i in 0..r.len() {
-                                if i == 0 { u.th(key: "$i", scope: "row") { u => tour.parts.prose(mut u, r[i]) } } else { u.td(key: "$i") { u => tour.parts.prose(mut u, r[i]) } }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 priv fn typed() -> react.Element needs { react.Render } {
     react.html { u =>
         u.div(class_name: "pair") { u =>
@@ -63,7 +43,7 @@ priv fn typed() -> react.Element needs { react.Render } {
 
 priv fn hosts() -> react.Element needs { react.Render } {
     react.html { u =>
-        u.show(table, TableProps { label: "Where it runs", head: ["", "what ran there"], rows: [
+        u.show(tour.parts.table, tour.parts.TableProps { label: "Where it runs", head: ["", "what ran there"], rows: [
             ["browsers", "this page, tested in Chromium"]
             ["Node 26", "the program above, npm packages, and React rendering to HTML"]
             ["Bun", "the same program"]
@@ -77,7 +57,7 @@ priv fn hosts() -> react.Element needs { react.Render } {
 priv fn libraries() -> react.Element needs { react.Render } {
     react.html { u =>
         u.show(tour.code.code, tour.code.CodeProps { lang: .Blood, label: "Bindings", text: "/// A component, a hook and a client from npm.\npub fn select(mut u: react.Ui, p: SelectProps) { react.component(\"react-select\", \"default\") }\npub fn use_params() -> js.Record<str> needs { react.Hooks } { js.import(\"react-router\", \"useParams\") }\npub fn client() -> Client { js.once { => new_client() } }" })
-        u.show(table, TableProps { label: "What was tested", head: ["", "tested in a browser"], rows: [
+        u.show(tour.parts.table, tour.parts.TableProps { label: "What was tested", head: ["", "tested in a browser"], rows: [
             ["libraries", "React Hook Form, Radix, React Query, TanStack Virtual, React Router, Zustand, Recharts, Motion, `react-error-boundary`, `react-select`"]
             ["React Compiler 1.0", "accepts the output, so it can add the memoization"]
             ["hot reload in Vite", "components keep their state after an edit"]
@@ -87,7 +67,7 @@ priv fn libraries() -> react.Element needs { react.Render } {
 
 priv fn compared() -> react.Element needs { react.Render } {
     react.html { u =>
-        u.show(table, TableProps { label: "Comparison", head: ["", "TypeScript", "Blood"], rows: [
+        u.show(tour.parts.table, tour.parts.TableProps { label: "Comparison", head: ["", "TypeScript", "Blood"], rows: [
             ["what a call can fail with", "not in its type", "*in its type*"]
             ["a forgotten case", "often found, always with a `never` check", "*doesn't build*"]
             ["integers", "`number`", "*up to 64 bits, stops on overflow*"]
@@ -106,7 +86,7 @@ priv fn compared() -> react.Element needs { react.Render } {
 
 priv fn limits() -> react.Element needs { react.Render } {
     react.html { u =>
-        u.show(table, TableProps { label: "Limits", head: ["limit", "instead"], rows: [
+        u.show(tour.parts.table, tour.parts.TableProps { label: "Limits", head: ["limit", "instead"], rows: [
             ["C code, arenas, sockets and terminals", "bind what Node or the browser has"]
             ["types computed from other types, as in tRPC and Zod", "write the type by hand"]
             ["decorators and classes", "write those in JavaScript and bind them"]
@@ -129,6 +109,12 @@ pub fn page() -> react.Element needs { react.Render, js.Page, std.sys.Clock, std
             u.section(id: "language", aria_label: "The language") { u =>
                 u.show(tour.explorer.explorer, tour.explorer.ExplorerProps { label: "The language", examples: tour.explorer.LANGUAGE.to_vec(), ends: "js" })
             }
+            u.show(tour.parts.band, tour.parts.BandProps { id: "effects", title: "Effects", body: react.html { u => u.mount(tour.effects.effects) }, notes: [
+                "An effect is what a function does besides giving a result: read a clock, send a request, fail. In Blood its type says so."
+                "`needs` lists the services it uses, and `fails` what can go wrong. A function that leaves one out *doesn't build*."
+                "`provide` picks the version of a service, called a layer: one for the browser, one for a native program, one for a test. The function stays the same."
+                "React's `useEffect` is something else. It has its own example under React."
+            ] })
             u.show(tour.parts.band, tour.parts.BandProps { id: "mistakes", title: "What doesn't build", body: react.html { u => u.show(tour.mistakes.mistakes, tour.mistakes.MistakesProps { mistakes: tour.mistakes.LANGUAGE.to_vec() }) }, notes: [
                 "The checks are those of native Blood: types, ownership, and what a function can fail with."
                 "Each message is the compiler's own."

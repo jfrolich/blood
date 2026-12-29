@@ -1,0 +1,41 @@
+/// What `needs`, `fails` and `provide` are, and what they become.
+namespace tour.effects
+
+priv fn shop() -> react.Element needs { react.Render } {
+    let (count, set_count) = react.use_state(4u32)
+    react.html { u =>
+        u.div(class_name: "stage") { u =>
+            u.input(r#type: "range", min: "0", max: "9", aria_label: "On the shelf", value: "$count", on_change: react.on { e => set_count.to(std.num.parse_u32(e.value()) ?? 0) })
+            u.p_with { u => tour.parts.prose(mut u, "`visit(3, $count)`: buys 3 from a shelf that holds $count") }
+            u.p(tour.language.effects.visit(3, count), class_name: "result", role: "status")
+        }
+    }
+}
+
+pub fn effects() -> react.Element needs { react.Render } {
+    react.html { u =>
+        u.mount(shop)
+        u.div(class_name: "pair") { u =>
+            u.figure { u => u.figcaption("effects.blood"); u.show(tour.code.code, tour.code.CodeProps { lang: .Blood, label: "Blood with effects", text: tour.code.file("language/effects.blood") }) }
+            u.figure { u => u.figcaption("effects.js"); u.show(tour.code.code, tour.code.CodeProps { lang: .Js, label: "The JavaScript it becomes", text: tour.explorer.shown(tour.code.file("language/effects.js")) }) }
+        }
+        u.show(tour.parts.table, tour.parts.TableProps { label: "What effects become", head: ["in Blood", "what it says", "in JavaScript"], rows: [
+            ["`needs`", "the services a function uses", "an extra argument, here `stock`; for a component, a prop"]
+            ["`fails`", "what a caller has to handle or pass on", "`throw`, with an `Error` that holds the value"]
+            ["`provide`", "the layer that the code inside gets", "the object that is passed, here `shelfLayer(count)`"]
+            ["`Tasks`", "the service for work that may wait", "`async`, when something in it does wait"]
+        ] })
+        u.show(tour.parts.table, tour.parts.TableProps { label: "Services that come with Blood", head: ["service", "in a browser", "native", "in a test"], rows: [
+            ["`std.sys.Clock`", "`js.Clock`", "`std.sys.Clock.Live`", "`std.sys.Clock.Test`"]
+            ["`std.sys.Random`", "`js.Random`", "`std.sys.Random.Live`", "`std.sys.Random.Fixed`"]
+            ["`http.Client`", "`http.web.Fetch`", "`http.Client.Host`", "`http.Client.Stub`"]
+            ["`storage.Store`", "`storage.web.Local`", "`storage.dir.Files`", "`storage.Store.Memory`"]
+            ["`js.Page`", "`js.Page.Live`", "none", "one you write"]
+        ] })
+        u.p_with(class_name: "foot") { u =>
+            tour.parts.prose(mut u, "`js.Browser` is `js.Clock`, `js.Random` and `js.Page.Live` in one. For all the rules, read ")
+            u.a("the effects guide", href: "https://github.com/anomalyco/blood/blob/dev/docs/guide/effects.md", class_name: "red")
+            u.text(".")
+        }
+    }
+}

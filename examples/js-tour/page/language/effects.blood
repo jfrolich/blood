@@ -1,0 +1,25 @@
+namespace tour.language.effects
+
+pub service Stock { fn left() -> u32 }
+pub struct SoldOut { wanted: u32, left: u32 }
+
+/// Asks a service, and may fail. Its type says both.
+pub fn buy(n: u32) -> str needs { Stock } fails { SoldOut } {
+    let left = Stock.left()
+    if n > left { fail SoldOut { wanted: n, left } }
+    "Bought $n of $left."
+}
+
+/// One version of the service: a shelf that holds `count`.
+pub layer Shelf(count: u32): Stock {
+    fn left() -> u32 { count }
+}
+
+/// Provides the service and handles the failure, so its own type has neither.
+pub fn visit(n: u32, count: u32) -> str {
+    provide { Shelf(count) } {
+        try { buy(n)? } catch {
+            SoldOut { left, .. } => "Only $left left."
+        }
+    }
+}
