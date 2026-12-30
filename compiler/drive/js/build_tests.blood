@@ -1,0 +1,76 @@
+/// `blood build --emit js` on small projects of its own: what lands in the output directory, and what is refused.
+namespace blood.drive
+
+/// Builds `app` of the project in `root` into its `out`, as `js_once` does.
+priv fn js_built(root: str, seed: u64) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault } {
+    blood.dev_x64.enable_test_host_override()
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    let lib = QueryStd {}
+    let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 3, b: 1, c: 4, d: seed }, "")?
+    exec_js_v2(b2b_inv("$root/db", Command.BuildJs { entry: "app", out: "$root/out" }), root, mut lib, id, mut [], mut prof)?
+}
+
+test "blood build --emit js gives an impl of std the dictionaries it takes" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "js-maps")?
+        defer { std.os.remove_all(dir) ?? () }
+        b2b_put(dir, "workspace.blood", "Workspace { members: [\"std\", \"app\"] }\n")
+        b2b_put(dir, "std/package.blood", "Package { name: \"std\", trust: .Std }\n")
+        b2b_put(dir, "std/lib.blood", """
+namespace std
+pub trait Eq { fn eq(a: Self, b: Self) -> bool }
+pub trait Hash { fn hash(x: Self) -> u64 }
+impl Eq for u32 { fn eq(a: Self, b: Self) -> bool { a == b } }
+impl Hash for u32 { fn hash(x: Self) -> u64 { 1u64 } }
+pub struct Pair<K, V> { key: K, value: V }
+impl<K: Eq + Hash, V: Eq> Eq for Pair<K, V> { fn eq(a: Self, b: Self) -> bool { Eq.eq(a.value, b.value) } }
+""")
+        b2b_put(dir, "app/package.blood", "Package { name: \"app\" }\n")
+        b2b_put(dir, "app/lib.blood", "namespace app\npub fn same(a: std.Pair<u32, u32>, b: std.Pair<u32, u32>) -> bool { std.Eq.eq(a, b) }\n")
+        let said = js_built(dir, 62)?
+        assert said.code == 0u8
+        // The one for `Hash` is left out, by the caller too, unless someone wrote a `Hash`.
+        assert b2b_read("$dir/out", "std.js").contains("EqForPair = (eq, eq2) =>")
+        assert b2b_read("$dir/out", "app.js").contains("EqForPair($$.eqScalar, $$.eqScalar)")
+    }
+}
+
+test "blood build --emit js refuses a component that provides a layer that keeps something" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let dir = std.os.temp_dir(sse_tmp(), "js-layers")?
+        defer { std.os.remove_all(dir) ?? () }
+        b2b_put(dir, "workspace.blood", "Workspace { members: [\"react\", \"app\"] }\n")
+        b2b_put(dir, "react/package.blood", "Package { name: \"react\" }\n")
+        b2b_put(dir, "react/react.blood", """
+namespace react
+pub struct Element { raw: u32 }
+pub struct Ui { raw: u32 }
+pub fn element() requires false { element() }
+pub fn fragment() -> Element requires false { fragment() }
+pub fn html(children: (mut Ui) -> ()) -> Element { fragment() }
+pub fn show<P>(mut u: Ui, view: (P) -> Element, props: P) { element() }
+""")
+        b2b_put(dir, "app/package.blood", "Package { name: \"app\", deps: [Dep { name: \"react\" }] }\n")
+        // Each render would start `one` anew; `n` is the same for the same props.
+        for (layer, code) in [("Fresh", 1u8), ("Given(p.id)", 0u8), ("Bundled", 0u8)] {
+            b2b_put(dir, "app/app.blood", """
+namespace app
+pub struct Props { id: u32 }
+pub service Keep { fn read() -> u32 }
+pub layer Fresh: Keep { let one: Props = Props { id: 1 }; fn read() -> u32 { one.id } }
+pub layer Given(n: u32): Keep { fn read() -> u32 { n } }
+pub layer Plain: Keep { fn read() -> u32 { 7 } }
+pub bundle Bundled = { Plain }
+pub fn inner(p: Props) -> react.Element needs { Keep } { let n = Keep.read(); react.html { u => if n > p.id { react.show(mut u, { q => inner(q) }, Props { id: n }) } } }
+pub fn card(p: Props) -> react.Element { react.html { u => provide { $layer } { react.show(mut u, { q => inner(q) }, Props { id: 1 }) } } }
+""")
+            let said = js_built(dir, 63)?
+            assert said.code == code
+            assert said.text.contains("would start what that layer keeps in a `let` anew") == (code != 0u8)
+        }
+    }
+}

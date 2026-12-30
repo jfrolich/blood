@@ -491,6 +491,21 @@ test "cli_parse: --version/-V, --frozen, branch_explicit, multi-glob map and mul
     assert pa(["map", "pkg/a", "pkg/b", "--outline"])?.cmd is Command.Query { cmd: QueryCmd.Map { req } } && req.outline && req.paths == ["pkg/a", "pkg/b"]
 }
 
+test "cli_parse: build --emit js needs an entry and a directory and takes no native build flag" {
+    assert pa(["build", "todos", "--emit", "js", "-o", "out"])?.cmd is .BuildJs { entry: "todos", out: "out", watch: false }
+    assert pa(["build", "todos", "--emit", "js", "-o", "out", "--watch"])?.cmd is .BuildJs { watch: true, .. }
+    let refused: Vec<(Vec<str>, str)> = [
+        (["build", "--emit", "js", "-o", "out"], "needs what to build"),
+        (["build", "todos", "--emit", "js"], "requires -o DIR"),
+        (["build", "todos", "--emit", "js", "-o", "out", "--release"], "cannot combine with --release"),
+        (["build", "todos", "--emit", "js", "-o", "out", "--target=wasm32-wasip1"], "cannot combine with --target"),
+        (["build", "app.main", "-o", "app", "--watch"], "--watch requires --emit js"),
+    ]
+    for (argv, want) in refused {
+        assert try { let _ = pa(argv)?; false } catch { CliError.BadOperand { want: said, .. } => said.contains(want), _ => ? }
+    }
+}
+
 test "cli_parse: build --cdylib --emit-header, --emit-ir, --std-store and profile --static parse and refuse invalid combos" {
     let b = pa(["build", "--cdylib", "hex_dsp", "--emit-header", "include/hex_dsp.h", "-o", "libhex_dsp.so"])?
     match b.cmd {
@@ -1386,6 +1401,7 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
     if verb == "build" {
         if flag == "--std-store" { return ["build", "--std-store", "ss"] }
         if flag == "--no-fallback" { return ["build", "--dev", "app.main", "-o", "out", "--no-fallback"] }
+        if flag == "--watch" { return ["build", "app", "-o", "out", "--emit", "js", "--watch"] }
         if flag == "--emit" { return ["build", "app.main", "-o", "out", "--emit", "cdylib"] }
         if flag == "-o" { return ["build", "app.main", "-o", "out"] }
         if flag == "--opt" { return ["build", "app.main", "-o", "out", "--opt", "2"] }
@@ -2674,7 +2690,7 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
 
     // Invalid and repeated `--emit` values.
     assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit=wasm"])?; false } catch {
-        CliError.BadOperand { verb: "build", arg: "wasm", want, .. } => want == "exe, dylib, cdylib, staticlib or ir"
+        CliError.BadOperand { verb: "build", arg: "wasm", want, .. } => want == "exe, dylib, cdylib, staticlib, ir or js"
         _ => ?
     }
     assert try { let _ = pa(["build", "app.main", "-o", "out", "--emit", "exe", "--emit", "dylib"])?; false } catch {
@@ -2729,8 +2745,8 @@ test "cli_parse: build --emit selects output kind, conflicts with legacy flags, 
     let build_usage = help_line_for_verb(bh, "usage: blood build")
     let build_flags = help_line_for_verb(bh, "flags:")
     assert has_flag_token(bh, "--emit") && has_flag_token(all, "--emit")
-    assert bh.contains("--emit exe|dylib|cdylib|staticlib|ir") && all.contains("--emit exe|dylib|cdylib|staticlib|ir")
-    assert build_usage.contains("[--emit exe|dylib|cdylib|staticlib|ir | --export-rt]")
+    assert bh.contains("--emit exe|dylib|cdylib|staticlib|ir|js") && all.contains("--emit exe|dylib|cdylib|staticlib|ir|js")
+    assert build_usage.contains("[--emit exe|dylib|cdylib|staticlib|ir|js | --export-rt]")
     assert has_flag_token(build_flags, "--export-rt")
     assert !build_flags.contains("--export-rt=")
     assert !build_flags.contains("--export-rt[")

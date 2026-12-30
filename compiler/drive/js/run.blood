@@ -1,0 +1,259 @@
+/// `blood build --emit js`: check the project, then print what the entry reaches as ES modules.
+/// Like `blood lint`, it reads the checked graphs of one prepared session and stops there: no
+/// layout, no BIR, no linker. The Wasm modules the page loads are ordinary builds after that.
+namespace blood.drive
+
+pub fn dispatch_js_v2(inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, mut tel: blood.diag.CallTelemetry) -> blood.diag.Rendered needs { std.os.Libc } {
+    let .BuildJs { watch: true, .. } = inv.cmd else { return js_once(inv, identity, mut prof, mut tel) }
+    let disk = blood.drive_core.system_disk()
+    let saved: Vec<u8> = []
+    // Builds again whenever a file looks different, until it is stopped or nobody reads what it says.
+    // A program that is refused leaves the last good output in place.
+    loop {
+        // Looked at before the build, so an edit made during it counts.
+        let built = js_stamps(mut disk, mut saved)
+        let made = js_once(inv, identity, mut prof, mut tel)
+        let told = if made.code == 0u8 || inv.format is .Json { try std.os.print(made.text) } else { try std.os.eprint(made.text) }
+        if told is .Err { return made }
+        loop {
+            provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(200)) }
+            if js_stamps(mut disk, mut saved) != built { break }
+        }
+    }
+}
+
+/// What the project's files looked like, manifests included. `saved` keeps the last discovery, so
+/// looking again costs one `lstat` per file. An unreadable project has no stamps.
+priv fn js_stamps(mut disk: blood.drive_core.Disk, mut saved: Vec<u8>) -> (blood.Hash, Vec<(str, Option<blood.drive_core.ProbeStat>)>) needs { std.os.Libc } {
+    let .Some(found) = blood.drive_core.probe_discovery(mut disk, ".", saved.view_of()) else { return (blood.zero_hash(), []) }
+    if found.replacement is .Some(bytes) { saved = bytes }
+    (found.manifest, [(f.path.clone(), blood.drive_core.probe_stat(f.path)) for f in found.program.files])
+}
+
+priv fn js_once(inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, mut tel: blood.diag.CallTelemetry) -> blood.diag.Rendered needs { std.os.Libc } {
+    let .BuildJs { out, .. } = inv.cmd.clone() else { return qv2_host_refused(HostRefusal { text: "expected a build request" }, inv.format, 2u8) }
+    let disk = blood.drive_core.system_disk()
+    try {
+        let (lib, root) = qv2_library(mut disk, inv, identity.image, mut prof)?
+        let wasm: Vec<str> = []
+        let done = provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            exec_js_v2(inv, root, mut lib, identity, mut wasm, mut prof)?
+        }
+        for entry in wasm {
+            let build = inv.clone()
+            build.cmd = Command.Build { entry: entry.clone(), out: "$out/${entry.replace(".", "/")}.wasm", target: "wasm32-unknown-unknown", kind: blood.drive_core.LinkKind.CDylib }
+            let linked = dispatch_query_v2(build, identity, mut prof, mut tel)
+            if linked.code != 0u8 { return linked }
+        }
+        done
+    } catch {
+        CheckoutRootMismatch { text, .. } => cli_usage_refusal(text, inv.format)
+        blood.drive_core.BackingRefused { dir, .. } => qv2_b2b_host_fault("$dir: backing refused", inv.format)
+        blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format)
+    }
+}
+
+/// Checks the project and writes its modules. `wasm` gets the entry of each Wasm module they load.
+priv fn exec_js_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut wasm: Vec<str>, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let fmt = inv.format
+    let .BuildJs { entry, out, .. } = inv.cmd.clone() else { return qv2_host_refused(HostRefusal { text: "expected a build request" }, fmt, 2u8) }
+    // An ordinary check first: it re-checks only what an edit reaches, and accepts the result.
+    let check = CliInvocation { cmd: Command.Check { names: [] }, ..inv.clone() }
+    let checked = qv2_run(check, root, mut lib, identity, mut prof)?
+    if checked.code != 0u8 { return checked }
+    let disk = blood.drive_core.system_disk()
+    let stale = admit_stale_policy(mut disk, inv.db, inv.branch, root, query_std_upstream(lib))
+    let owner = match lint_open_owner(inv, query_std_backing(lib), stale) { .Ok(value) => value, .Err(error) => return qv2_host_refused(HostRefusal { text: "the store cannot be opened: $error" }, fmt, 2u8) }
+    let read = match js_read(inv, root, mut lib, identity, move owner, mut prof)? { .Ok(value) => value, .Err(error) => return error }
+    defer read.cs.close()
+    if !read.cs.is_clean() { return qv2_b2b_verdict(mut read, fmt, "build") }
+    try { js_write(mut read, entry, out, mut wasm, fmt)? } catch { fault => qv2_b2b_qfault(fault, fmt) }
+}
+
+/// The graphs the check just accepted, read back without checking again. A checkout the check could
+/// not seal, such as one in a read-only store, is evaluated once more in private.
+priv fn js_read(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, move owner: blood.store_v2.Session, mut prof: blood.drive_core.RunProfile) -> Result<Qv2Read, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    if k2_sealed_checkout_digests(inv.db, owner.owner()) is .Some {
+        match qv2_b2b_prepare_lint(inv, root, mut lib, identity, move owner, mut prof)? {
+            .Ok(.Some(read)) => return .Ok(read)
+            .Ok(.None) => ()
+            .Err(error) => return .Err(error)
+        }
+    }
+    qv2_b2b_prepare(inv, root, mut lib, identity, Command.Check { names: [] }, [], .None, [], mut prof)?
+}
+
+/// What reading some definitions leaves for the next: the signatures, which many share, and the
+/// names of all these mention.
+priv struct JsSeen {
+    contracts: Map<blood_core.DefId, Option<blood.query.FrontSigRow>> = Map.new()
+    closed: Set<blood_core.DefId> = Set.new()
+    names: Map<blood_core.DefId, str> = Map.new()
+}
+/// A definition as the store holds it, and what its checked body says.
+priv struct JsRow { id: blood_core.DefId, input: blood.query.MemberInput, core: Option<Vec<u8>> }
+priv struct JsBody { graphs: Vec<blood.cfg.Cfg> = [], slins: Vec<Option<blood.ingest.Lineage>>, hashes: Vec<blood.Hash> = [], derived: bool = false, cleanups: Vec<blood.js.Cleanup> = [] }
+
+/// The definitions `wanted` as the check left them, without those that have no signature. The store
+/// is read in order, and what it holds is decoded on every core.
+priv fn js_members(mut read: Qv2Read, wanted: Vec<blood_core.DefEntry>, mut seen: JsSeen) -> Vec<blood.js.Member> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let products: Vec<blood_core.Product> = []
+    let ids = [e.id for e in wanted]
+    for id in ids { for phase in [blood_core.Phase.Check, blood_core.Phase.Contract] { products.push(blood.query.member_product(id, phase)) } }
+    read.cs.prefetch_outputs(products.view_of(), [blood_core.Facet.Signature, blood_core.Facet.Fields, blood_core.Facet.TypedCore])?
+    let rows: Vec<JsRow> = []
+    for id in ids {
+        let .Some(input) = read.cs.member_at(id)? else { continue }
+        rows.push(JsRow { id, core: read.cs.output_nocache(blood.query.member_product(id, blood_core.Phase.Check), blood_core.Facet.TypedCore)?, input })
+    }
+    let decoded = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map_dynamic(rows.view_of(), 1, |r: JsRow| -> Result<JsBody, blood.query.QueryFault> { try js_body(r) }) }
+    let bodies: Vec<JsBody> = []
+    for one in move decoded {
+        let body = one?
+        lint_ensure_env_contracts(mut read.cs, mut seen.contracts, mut seen.closed, rows[bodies.len()].id, body.slins.view_of())?
+        bodies.push(body)
+    }
+    for id in seen.closed.items_view() {
+        if !seen.names.contains(id) && read.cs.binding(id) is .Some(name) { seen.names.insert(id, blood.declared_join(name.ns, name.label)) }
+    }
+    let numbers = [i for i in 0..rows.len()]
+    let sites = read.sites
+    let contracts = seen.contracts
+    let names = seen.names
+    let made = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map_dynamic(numbers.view_of(), 1, |i: u64| -> Option<blood.js.Member> { js_member(rows[i], bodies[i], contracts, names, sites) }) }
+    let out: Vec<blood.js.Member> = []
+    let k: u64 = 0
+    for one in move made {
+        if one is .Some(m) { m.graphs = std.mem.take(mut bodies[k].graphs); out.push(m) }
+        k += 1
+    }
+    out
+}
+
+priv fn js_body(r: JsRow) -> JsBody fails { blood.query.QueryFault } {
+    let body = JsBody { slins: lint_k2_header_slots(r.input.targets) }
+    if r.core is .Some(raw) {
+        let core = try { blood.query.decode_answer<blood.query.CheckCore>(raw)? } catch { fault => fail blood.query.QueryFault.Read(fault) }
+        match core.types {
+            .Checked { cfg, ops, slot_lineages, slot_hashes, .. } => { body = JsBody { graphs: ops, slins: slot_lineages, hashes: slot_hashes }; body.graphs.push(cfg) }
+            _ => ()
+        }
+    }
+    let cleans = body.graphs.any { g => blood.js.cleans_up(g) }
+    if cleans || r.input.form.canon.len() > 0 && blood.codec.def_tag_of(r.input.form.canon[0]) is .Some(.Impl) {
+        let draft = try { blood.ingest.hydrate_slot_draft_borrowed(r.input.form, r.input.targets)? } catch {
+            blood.Unsupported { .. } => return body
+            blood.drive_core.Corrupt { .. } => fail blood.query.QueryFault.Invalid
+        }
+        body.derived = draft.def.kind is .Impl { derive_site: .Some, .. }
+        if cleans { body.cleanups = blood.js.cleanups_of(draft.def.exprs) }
+    }
+    body
+}
+
+/// Everything but the graphs, which stay in `b`, or `.None` for a definition without a signature.
+priv fn js_member(r: JsRow, b: JsBody, contracts: Map<blood_core.DefId, Option<blood.query.FrontSigRow>>, names: Map<blood_core.DefId, str>, sites: ImportSites) -> Option<blood.js.Member> {
+    let name = r.input.name
+    let .Some(.Some(row)) = contracts.get_view(r.id) else { return .None }
+    let full = blood.declared_join(name.ns, name.label)
+    let env = if b.graphs.len() > 0 || row.sig.node is .Struct | .Enum { lint_build_env_from_cache(contracts, blood.query.as_lineage(r.id), row.def_hash, b.slins.view_of(), b.hashes.view_of()) } else { blood.Sigs.empty() }
+    env.names = [if blood.query.inst_lineage(subject) is .Some(l) { names.get_cloned(blood.query.as_id(l)) ?? "" } else { "" } for subject in env.lineages]
+    let path = if sites.names.get_view(name) is .Some(s) { s.path.clone() } else { "" }
+    let line: u64 = 0
+    let locals: Vec<str> = []
+    let places: Vec<u64> = []
+    if sites.context(name) is .Some(x) {
+        let (from, col): (u64, u64) = if x.anchor is .Some(a) { line = a.start_line.to_u64(); (line, a.start_col.to_u64()) } else { (1, 1) }
+        let starts: Vec<Option<u32>> = [if e.rel_lo == 0 && e.len == 0 { .None } else { .Some(e.rel_lo) } for e in x.smap.expr_spans]
+        if !path.is_empty() { places = blood.js.places_of(x.item_text[blood.diag.store_body_lo(x.item_text, x.smap)..x.item_text.len()], starts, from, col) }
+        locals = x.smap.locals.clone()
+    }
+    .Some(blood.js.Member {
+        own: blood.js.own_row(env, full), name: full, ns: name.ns.clone(), path, line, public: r.input.visibility is .Public,
+        sig: row.sig.clone(), graphs: [], ops: if b.graphs.len() > 0 { b.graphs.len() - 1 } else { 0 }, env, locals, places, derived: b.derived, cleanups: b.cleanups.clone(),
+    })
+}
+
+@derive(std.Json)
+priv struct JsRefused { symbol: str, path: str, line: u64, message: str, used_by: str }
+@derive(std.Json)
+priv struct JsReport { route: str, ok: bool, output: str, files: Vec<str>, refused: Vec<JsRefused> }
+
+/// Writes a file unless it already says that: a dev server reloads what was written again.
+priv fn js_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let same = try { std.sys.Fs.read_text(path)? == text } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+    if !same { std.sys.Fs.write_atomic(path, text)? }
+}
+
+/// A version 3 source map. It holds the source too, so a bundler needs no other file.
+@derive(std.Json)
+priv struct JsMap { version: u64, file: str, sources: Vec<str>, @std.Json(rename: "sourcesContent") contents: Vec<Option<str>>, names: Vec<str>, mappings: str }
+
+priv fn js_map(file: str, trace: blood.js.Trace, root: str, out: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = "${std.sys.Fs.resolve(out)?}/$file"
+    let base = std.sys.Fs.resolve(root)?
+    let contents: Vec<Option<str>> = [try { .Some(std.sys.Fs.read_text("$base/$p")?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None } for p in trace.sources]
+    let sources = [blood.js.import_path(from, "$base/$p") for p in trace.sources]
+    let steps = file.split("/")
+    std.json.encode(JsMap { version: 3, file: steps[steps.len() - 1].clone(), sources, contents, names: [], mappings: trace.mappings.clone() })
+}
+
+/// Prints every public function and constant `entry` names, and all they use, into `out`.
+priv fn js_write(mut read: Qv2Read, entry: str, out: str, mut wasm: Vec<str>, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let all = read.entries.clone()
+    let by_name = Map.with_capacity<str, u64>(all.len())
+    let chosen: Vec<blood_core.DefEntry> = []
+    let inside = "$entry."
+    for i in 0..all.len() {
+        let full = blood.declared_join(all[i].name.ns, all[i].name.label)
+        if full == entry || all[i].name.ns == entry || all[i].name.ns.starts_with(inside) { chosen.push(all[i].clone()) }
+        by_name.insert(full, i)
+    }
+    let seen = JsSeen {}
+    // What choosing the roots decoded, for the build to take.
+    let decoded = Map.new<str, blood.js.Member>()
+    for m in move js_members(mut read, chosen, mut seen)? { decoded.insert(m.name.clone(), m) }
+    let (roots, extras) = blood.js.exports_of(decoded)
+    if roots.len() == 0 { return qv2_host_refused(HostRefusal { text: "`$entry` names no public function or constant to build", reason: .EmptySelection }, fmt, 2u8) }
+    let output = blood.js.build(roots, extras) { wanted =>
+        let missing: Vec<blood_core.DefEntry> = []
+        for name in wanted { if !decoded.contains(name) && by_name.lookup(name) is .Some(i) { missing.push(all[i].clone()) } }
+        for m in move js_members(mut read, missing, mut seen)? { decoded.insert(m.name.clone(), m) }
+        [decoded.remove(name) for name in wanted]
+    }?
+    if output.refused.len() > 0 { return js_refused(output.refused, out, fmt) }
+    wasm = output.wasm.clone()
+    for f in output.files {
+        let path = "$out/${f.path}"
+        try {
+            std.sys.Fs.make_dir_all(path[0..std.text.rfind(path, "/") ?? 0])?
+            let .Some(trace) = f.trace else { js_put(path, f.text)?; continue }
+            js_put("$path.map", js_map(f.path, trace, read.root, out)?)?
+            js_put(path, "${f.text}//# sourceMappingURL=${path[(std.text.rfind(path, "/") ?? 0) + 1..path.len()]}.map\n")?
+        } catch { std.sys.IoError { .. } => return qv2_b2b_host_fault("cannot write $path", fmt) }
+    }
+    let files = [f.path.clone() for f in output.files]
+    for name in output.wasm { files.push("${name.replace(".", "/")}.wasm") }
+    if fmt is .Json { return blood.diag.Rendered.json(JsReport { route: "query-v2", ok: true, output: out.clone(), files, refused: [] }, 0u8) }
+    let n = output.files.len()
+    let loads = if output.wasm.len() == 0 { "" } else { ", which load ${std.text.join(output.wasm, ", ")} as Wasm" }
+    blood.diag.Rendered { text: "ok: built $entry -> $out ($n ${if n == 1 { "module" } else { "modules" }}$loads)\n", code: 0u8 }
+}
+
+/// Every definition without a JavaScript form, at the line that declares it.
+priv fn js_refused(refused: Vec<blood.js.Refusal>, out: str, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if fmt is .Json {
+        let rows = [JsRefused { symbol: r.name.clone(), path: r.path.clone(), line: r.line, message: r.text.clone(), used_by: r.user.clone() } for r in refused]
+        return blood.diag.Rendered.json(JsReport { route: "query-v2", ok: false, output: out.clone(), files: [], refused: rows }, 1u8)
+    }
+    let text: str = ""
+    for r in refused {
+        if !r.path.is_empty() { text.push("${r.path}:${r.line}: ") }
+        text.push("error: `${r.name}` ${r.text}")
+        if !r.user.is_empty() { text.push(" (used by `${r.user}`)") }
+        text.push("\n")
+    }
+    let n = refused.len()
+    text.push("error: $n ${if n == 1 { "definition has" } else { "definitions have" }} no JavaScript; nothing was written\n")
+    blood.diag.Rendered { text, code: 1u8 }
+}

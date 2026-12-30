@@ -25,7 +25,7 @@ pub fn query_v2_validate(inv: CliInvocation) -> QueryAdmission {
         // Every retained build target is answered here: executables and library kinds, `--emit-ir`
         // (mandatory for the Windows cold bootstrap), `--emit-header`, `--state-type`, WASM and
         // Apple app targets. Its own refusals are the build's.
-        Command.Build { .. } => QueryAdmission.Admitted
+        .Build | .BuildJs => .Admitted
         Command.Show { .. } => QueryAdmission.Admitted
         Command.Query { cmd } => match cmd {
             QueryCmd.Defs { .. } | QueryCmd.Map { .. } => QueryAdmission.Admitted
@@ -905,6 +905,7 @@ pub fn dispatch_query_v2(inv: CliInvocation, identity: blood.emit.BinaryIdentity
     match inv.cmd {
         Command.Lint { .. } => return dispatch_lint_v2(inv, identity, mut prof)
         Command.Bench { .. } => return dispatch_bench_v2(inv, identity, mut prof)
+        .BuildJs => return dispatch_js_v2(inv, identity, mut prof, mut tel)
         Command.Profile { .. } => return dispatch_profile_v2(inv, identity, mut prof)
         _ => ()
     }
