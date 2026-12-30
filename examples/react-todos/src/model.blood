@@ -1,0 +1,39 @@
+/// The todo list on its own: no React, so `blood test` runs it.
+namespace todos.model
+
+@derive(Eq, Show)
+pub struct Todo { id: u32, title: str, done: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum Filter { All, Active, Done }
+
+pub fn Filter.keeps(f: Filter, t: Todo) -> bool {
+    match f { .All => true, .Active => !t.done, .Done => t.done }
+}
+
+/// `todos` with a new one at the end. A blank title adds nothing.
+pub fn add(todos: Vec<Todo>, title: str) -> Vec<Todo> {
+    let next = todos.clone()
+    if title.trim().is_empty() { return next }
+    let id: u32 = 1
+    for t in todos { if t.id >= id { id = t.id + 1 } }
+    next.push(Todo { id, title: title.trim() })
+    next
+}
+
+/// `todos` with one switched between done and not done.
+pub fn toggle(todos: Vec<Todo>, id: u32) -> Vec<Todo> {
+    let next = todos.clone()
+    for t in mut next { if t.id == id { t.done = !t.done } }
+    next
+}
+
+pub fn clear_done(todos: Vec<Todo>) -> Vec<Todo> { [t.clone() for t in todos if !t.done] }
+
+pub fn left(todos: Vec<Todo>) -> u64 { todos.count { t => !t.done } }
+
+pub fn summary(todos: Vec<Todo>) -> str {
+    let n = left(todos)
+    if n == 0 { return "All done" }
+    "$n ${if n == 1 { "item" } else { "items" }} left"
+}

@@ -30,6 +30,7 @@ its own build steps.
 | [`c-host/`](c-host/README.md) | Calling a Blood library from a C program: buffers, callbacks, threads and traps |
 | [`easyracer/`](easyracer/README.md) | All 15 [EasyRacer](https://github.com/jamesward/easyracer) structured-concurrency scenarios on `std.tasks.PoolTasks` and `pkg/http` |
 | [`llm-gateway/`](llm-gateway/README.md) | Streaming LLM reverse proxy on `pkg/http` with a 1,024-stream loopback self-test |
+| [`react-todos/`](react-todos/README.md) | A React app built with `blood build --emit js`: hooks, a form and `react-select` from npm |
 
 CI does not build this folder. Use the steps in each README to try it.
 
