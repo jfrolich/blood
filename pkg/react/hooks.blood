@@ -1,0 +1,110 @@
+/// Hooks, which only run while a component renders. Each needs `react.Hooks`, which a component has
+/// from its `react.Render`. A binding to another library's hook should need `react.Hooks` too: a
+/// function that needs tasks takes its callbacks for parallel work, which can't use every service.
+namespace react
+
+// State.
+
+/// Changes a state, which renders the component again.
+@derive(Copy)
+pub struct Setter<T> { priv raw: u32 }
+pub fn Setter.to<T>(s: Setter<T>, move v: T) { js.expr("#0(#1)") }
+/// Computes the next state from the latest one, for several changes before a render.
+pub fn Setter.update<T>(s: Setter<T>, f: (T) -> T) { js.expr("#0(#1)") }
+
+/// A state and the way to change it. The state is what this render shows, and changing it in place doesn't
+/// build, since React only renders again for a new value: give one to `Setter.to`, or make it from the latest
+/// state with `Setter.update`.
+pub fn use_state<T>(move init: T) -> (T, Setter<T>) needs { Hooks } { js.import("react", "useState") }
+/// A state whose first value takes work: `init` runs on the first render only.
+pub fn use_state_from<T>(init: () -> T) -> (T, Setter<T>) needs { Hooks } { js.import("react", "useState") }
+
+/// Sends a message to a reducer.
+@derive(Copy)
+pub struct Dispatch<M> { priv raw: u32 }
+pub fn Dispatch.send<M>(d: Dispatch<M>, move m: M) { js.expr("#0(#1)") }
+/// A state that changes by messages: `step` is a function that gives the next state.
+pub fn use_reducer<S, M>(step: (S, M) -> S, move init: S) -> (S, Dispatch<M>) needs { Hooks } { js.import("react", "useReducer") }
+
+/// The state to show while a change is on its way, and the way to set it.
+pub fn use_optimistic<T: Copy>(now: T) -> (T, Setter<T>) needs { Hooks } { js.import("react", "useOptimistic") }
+
+// References.
+
+/// A box that keeps its value between renders. Changing it renders nothing, so a component can't
+/// read it while rendering: the build refuses that.
+@derive(Copy)
+pub struct Ref<T> { priv raw: u32 }
+pub fn use_ref<T>(move init: T) -> Ref<T> needs { Hooks } { js.import("react", "useRef") }
+/// A box for an element: give it as `r#ref`, then ask `Ref.node` in a handler or an effect. Leave
+/// `empty` out.
+pub fn use_node(empty: js.Value = js.null()) -> Ref<js.Node> needs { Hooks } { js.import("react", "useRef") }
+pub fn Ref.get<T: Copy>(r: Ref<T>) -> T { js.expr("#0.current") }
+pub fn Ref.set<T>(r: Ref<T>, move v: T) { js.expr("#0.current = #1") }
+/// The element, while it is on the page.
+pub fn Ref.node(r: Ref<js.Node>) -> Option<js.Node> { js.expr("(#0.current ?? undefined)") }
+/// A function called with the element when it appears, used in place of a box.
+pub fn ref_to(f: (js.Node) -> ()) -> Ref<js.Node> { js.expr("(node) => { if (node) #0(node); }", pure: true) }
+
+// Effects. The build writes the dependency list from what the block reads.
+
+/// Runs `f` after a render that changed something `f` reads. It may wait: React then stops it at
+/// that point when something it reads changes or the component goes away, so an old answer never
+/// overwrites a new one, and its `defer`s run.
+pub fn use_effect(f: () -> ()) needs { Hooks } { effect("useEffect") }
+/// Like `use_effect`, for an effect that returns how to undo it.
+pub fn use_effect_undo(f: () -> js.Fn<fn() -> ()>) needs { Hooks } { effect("useEffect") }
+/// Like `use_effect`, before the browser paints.
+pub fn use_layout_effect(f: () -> ()) needs { Hooks } { effect("useLayoutEffect") }
+pub fn use_layout_effect_undo(f: () -> js.Fn<fn() -> ()>) needs { Hooks } { effect("useLayoutEffect") }
+/// Before any layout effect, for libraries that add styles.
+pub fn use_insertion_effect(f: () -> ()) needs { Hooks } { effect("useInsertionEffect") }
+/// A function for effects to call that always sees the latest values, and never runs one again.
+pub fn use_effect_event(f: () -> ()) -> js.Fn<fn() -> ()> needs { Hooks } { js.import("react", "useEffectEvent") }
+
+// Values kept between renders.
+
+/// The value `f` made, until something `f` reads changes.
+pub fn use_memo<T>(f: () -> T) -> T needs { Hooks } { effect("useMemo") }
+/// The same function again, until something it reads changes.
+pub fn use_callback<A>(f: |A| -> ()) -> js.Fn<fn(A) -> ()> needs { Hooks } { effect("useCallback") }
+
+// Around the tree.
+
+/// A value a component gives to everything below it. Make it with `js.once`.
+@derive(Copy)
+pub struct Context<T> { priv raw: u32 }
+pub fn create_context<T>(move init: T) -> Context<T> { js.import("react", "createContext", pure: true) }
+pub fn use_context<T>(c: Context<T>) -> T needs { Hooks } { js.import("react", "useContext") }
+
+/// An id that is the same on the server and in the browser.
+pub fn use_id() -> str needs { Hooks } { js.import("react", "useId") }
+/// A value from outside React: `subscribe` is given what to call on a change and returns how to stop.
+pub fn use_store<T: Copy>(subscribe: |js.Fn<fn() -> ()>| -> js.Fn<fn() -> ()>, read: () -> T) -> T needs { Hooks } { js.import("react", "useSyncExternalStore") }
+
+/// The value of a promise, showing the nearest `u.suspense` until it is there. The promise has to
+/// be the same on every render: make it outside, or take it from a prop. A condition may skip it.
+pub fn use_promise<T>(p: js.Promise<T>) -> T needs { Hooks } { js.import("react", "use") }
+
+// Urgency.
+
+/// Starts updates that may wait for more urgent ones.
+@derive(Copy)
+pub struct Start { priv raw: u32 }
+/// `f` may wait. Changes it makes after waiting need a `Start.run` of their own.
+pub fn Start.run(s: Start, f: () -> ()) { js.expr("#0(#1)") }
+/// Whether such an update is on its way, and how to start one.
+pub fn use_transition() -> (bool, Start) needs { Hooks } { js.import("react", "useTransition") }
+pub fn start_transition(f: () -> ()) { js.import("react", "startTransition") }
+/// The value of an earlier render while a new one is being drawn.
+pub fn use_deferred_value<T: Copy>(v: T) -> T needs { Hooks } { js.import("react", "useDeferredValue") }
+
+/// A state that changes by an action, which gets the state and what was sent, and may wait. The
+/// flag says whether one is running. Give the function to a form's `action`, or call it in a
+/// transition.
+pub fn use_action_state<S, P>(step: |S, P| -> S, move init: S) -> (S, js.Fn<fn(P) -> ()>, bool) needs { Hooks } { js.import("react", "useActionState") }
+
+/// Whether the form around the component is being sent.
+@derive(Copy)
+pub struct FormStatus { pending: bool }
+pub fn use_form_status() -> FormStatus needs { Hooks } { js.import("react-dom", "useFormStatus") }

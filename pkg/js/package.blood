@@ -1,0 +1,7 @@
+/// `js`: bindings to JavaScript for `blood build --emit js`. A binding is an ordinary function whose
+/// body names the JavaScript it stands for, so a package can bind any npm module.
+Package {
+    name: "js"
+    src: "."
+    caps: []
+}

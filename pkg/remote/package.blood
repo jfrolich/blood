@@ -1,0 +1,7 @@
+/// `remote`: calls a service that runs on the other side of a boundary, such as a Wasm module or a
+/// server, as if it ran here. Values cross as JSON.
+Package {
+    name: "remote"
+    src: "."
+    caps: []
+}

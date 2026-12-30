@@ -41,6 +41,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `pg`: a PostgreSQL client
 - `redis` (early): a Redis client
 - `sql`, `sql.sqlite`, `sql.pg`: one interface for SQL databases, on `bsqlite` or `pg`
+- `storage`, `storage.dir`, `storage.web` (early): small texts by name, in a directory or a browser
 
 ## Networking
 
@@ -48,9 +49,11 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `http`: HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets
 - `http.h3` (early): HTTP/3 over `quic`
 - `http.tls`: HTTPS for `http` clients (unaudited; not for production)
+- `http.web` (early): `http.Client` over JavaScript's `fetch`
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `mcp`, `mcp.client`, `mcp.events`, `mcp.http`, `mcp.oauth`, `mcp.process`, `mcp.skills`, `mcp.stdio`, `mcp.tasks`, `mcp.testing` (early): MCP server, client and extensions
+- `remote`, `remote.server`, `remote.wasm`, `remote.web` (early): typed calls from JavaScript to a server or Wasm module
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
 - `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production)
 - `tls.awslc` (early): AWS-LC `tls.Tls`
@@ -104,6 +107,8 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `terminal`: terminal screens, input decoding and drawing, under `tui`
 - `vt`: a terminal emulator without a window
 - `pty`: starts programs in a pseudo-terminal
+- `js`, `js.bind` (early): JavaScript and npm bindings for `blood build --emit js`
+- `react` (early): React components and hooks
 - `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`, `ui.tokens`: the parts `ui` and `tui` are built from
 
 ## Graphics, audio and time

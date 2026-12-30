@@ -1,0 +1,7 @@
+/// `remote.server`: the far end of a service on an HTTP server.
+Package {
+    name: "remote.server"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

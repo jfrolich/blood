@@ -1,0 +1,6 @@
+/// `storage`: small texts kept by name, such as settings or a draft, wherever the program runs.
+Package {
+    name: "storage"
+    src: "."
+    caps: []
+}

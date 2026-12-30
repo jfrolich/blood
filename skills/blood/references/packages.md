@@ -76,6 +76,9 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `sql` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock` |
 | `sql.sqlite` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock`, `Fs`, `Random`, `Stdio` |
 | `sql.pg` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock`, `Fs`, `Net`, `Random` |
+| `storage` (early) | small texts by name, in a directory or a browser | pure |
+| `storage.dir` (early) | small texts by name, in a directory or a browser | `Fs` |
+| `storage.web` (early) | small texts by name, in a directory or a browser | pure |
 
 ## Networking
 
@@ -85,6 +88,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `http` | HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `http.h3` (early) | HTTP/3 over `quic` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `ffi` (via dep) |
 | `http.tls` | HTTPS for `http` clients (unaudited; not for production) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `http.web` (early) | `http.Client` over JavaScript's `fetch` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `jsonrpc` (early) | JSON-RPC 2.0 messages, clients and servers | pure |
 | `jwt` (early) | signs and verifies JSON Web Tokens | pure |
 | `mcp` (early) | MCP server, client and extensions | pure |
@@ -97,6 +101,10 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `mcp.stdio` (early) | MCP server, client and extensions | `Stdio` |
 | `mcp.tasks` (early) | MCP server, client and extensions | pure |
 | `mcp.testing` (early) | MCP server, client and extensions | pure |
+| `remote` (early) | typed calls from JavaScript to a server or Wasm module | pure |
+| `remote.server` (early) | typed calls from JavaScript to a server or Wasm module | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `remote.wasm` (early) | typed calls from JavaScript to a server or Wasm module | `ffi` |
+| `remote.web` (early) | typed calls from JavaScript to a server or Wasm module | pure |
 | `quic` (early) | QUIC through ngtcp2 and OpenSSL | `Clock`, `Fs`, `Net`, `ffi` |
 | `tls` | TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production) | `Fs` |
 | `tls.io` | TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production) | `Fs`, `Net` |
@@ -161,6 +169,9 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `terminal` | terminal screens, input decoding and drawing, under `tui` | `Env`, `ffi` |
 | `vt` | a terminal emulator without a window | pure |
 | `pty` | starts programs in a pseudo-terminal | `ffi` |
+| `js` (early) | JavaScript and npm bindings for `blood build --emit js` | pure |
+| `js.bind` (early) | JavaScript and npm bindings for `blood build --emit js` | pure |
+| `react` (early) | React components and hooks | pure |
 | `ui.authority` | the parts `ui` and `tui` are built from | pure |
 | `ui.doc` | the parts `ui` and `tui` are built from | pure |
 | `ui.handoff` | the parts `ui` and `tui` are built from | pure |

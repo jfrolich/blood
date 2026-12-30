@@ -1,0 +1,235 @@
+/// The deriver behind `@derive(remote.Api)`: both ends of a service, from its operations.
+namespace remote.internal
+
+priv fn refuse(field: str, move reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason } }
+
+/// The type a value crosses as: a view crosses as what it views.
+priv fn crossing(s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.Ty {
+    match std.meta.ty_node(s, ty) { .View { elem } => crossing(s, elem), _ => ty }
+}
+priv fn is_unit(s: std.meta.Schema, ty: std.meta.Ty) -> bool { std.meta.ty_node(s, ty) is .Unit }
+
+/// Writes what a type looks like, down to its fields, so that any change to it changes the text.
+priv fn spell(s: std.meta.Schema, ty: std.meta.Ty, mut seen: Vec<str>, mut out: str) fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        .Unit => out.push("()")
+        .Bool => out.push("bool")
+        .Str => out.push("str")
+        .Scalar { kind } => out.push(match kind {
+            .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64", .I8 => "i8", .I16 => "i16", .I32 => "i32", .I64 => "i64",
+            .F16 => "f16", .F32 => "f32", .F64 => "f64", .Bool => "bool",
+        })
+        .View { elem } => spell(s, elem, mut seen, mut out)?
+        .Array { len, elem } => { out.push("[$len "); spell(s, elem, mut seen, mut out)?; out.push("]") }
+        .Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            out.push(info.path)
+            for a in args { out.push("<"); spell(s, a, mut seen, mut out)?; out.push(">") }
+            if seen.contains(info.path) || info.path.starts_with("std.") { return }
+            seen.push(info.path.clone())
+            match info.shape {
+                .Struct { fields, .. } => { out.push("{"); spell_fields(s, fields, mut seen, mut out)?; out.push("}") }
+                .Enum { variants, .. } => {
+                    out.push("{")
+                    for v in variants { out.push(v.name); out.push("("); spell_fields(s, v.fields, mut seen, mut out)?; out.push(")") }
+                    out.push("}")
+                }
+                .Refined { refined } => { out.push(refined.rule); spell(s, refined.base, mut seen, mut out)? }
+                _ => ()
+            }
+        }
+        .Slice => fail refuse("", "a slice can't cross; take a `Vec` or a `str`")
+        .Closure | .Fn | .ClosureFrom => fail refuse("", "a function can't cross to the other side")
+        _ => fail refuse("", "a value of this type can't cross to the other side")
+    }
+}
+priv fn spell_fields(s: std.meta.Schema, fields: Vec<std.meta.Field>, mut seen: Vec<str>, mut out: str) fails { std.meta.Refused } {
+    for f in fields { out.push(f.name); out.push(":"); spell(s, f.ty, mut seen, mut out)?; out.push(",") }
+}
+
+/// The operations and every type they name, as one number.
+priv fn contract_of(s: std.meta.Schema, ops: Vec<std.meta.OpSig>) -> str fails { std.meta.Refused } {
+    let out: str = ""
+    let seen: Vec<str> = []
+    for op in ops {
+        out.push(op.sig.name)
+        for p in op.sig.params {
+            if !(p.convention is .Read | .Move) { fail refuse(op.sig.name, "`${p.name}` is `mut`, and nothing changed on the other side comes back") }
+            out.push(" ${p.name}:")
+            try { spell(s, p.ty, mut seen, mut out)? } catch { std.meta.Refused { reason, .. } => fail refuse(op.sig.name, "`${p.name}`: $reason") }
+        }
+        out.push("->")
+        try { spell(s, op.sig.return_type, mut seen, mut out)? } catch { std.meta.Refused { reason, .. } => fail refuse(op.sig.name, "the answer: $reason") }
+        // The order they arrive in can differ between two builds of the same source.
+        let fails = [std.meta.def_info(s, e) for e in op.sig.fails]
+        fails.sort_by({ a, b => a.path.cmp(b.path) })
+        for info in fails {
+            out.push(" fails ${info.path}{")
+            match info.shape {
+                .Struct { fields, .. } => spell_fields(s, fields, mut seen, mut out)?
+                .Enum { variants, .. } => for v in variants { out.push(v.name); out.push("("); spell_fields(s, v.fields, mut seen, mut out)?; out.push(")") }
+                _ => fail refuse(op.sig.name, "`${info.name}` is not a struct or an enum")
+            }
+            out.push("}")
+        }
+        out.push(";")
+    }
+    "${std.hash.fnv1a(out)}"
+}
+
+/// What an operation that has no other failure than the ones here raises, taken apart and made again
+/// with the type it had: a `catch` of several types can't use the value itself.
+priv fn failure_arms(mut b: std.meta.Builder, s: std.meta.Schema, failed: std.meta.Def, def: std.meta.Def, mut arms: Vec<std.meta.MatchArm>) {
+    let info = std.meta.def_info(s, def)
+    let ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: [] })
+    let name = info.path.clone()
+    match info.shape {
+        .Struct { fields, .. } => {
+            let (pats, inits) = again(mut b, fields)
+            let pat = std.meta.push_pat(mut b, std.meta.PatNode.Struct { ty: def, fields: pats })
+            arms.push(std.meta.arm(mut b, pat, quote { $failed<$(ty)>($name, $def { ..$inits }) }))
+        }
+        .Enum { variants, .. } => for v in variants {
+            let vname = v.name.clone()
+            let (pats, inits) = again(mut b, v.fields)
+            let pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: def, variant: vname.clone(), fields: pats })
+            let made = if std.meta.is_positional(v.fields) { std.meta.positional_variant(mut b, def, vname, inits) } else { quote { $def.$vname { ..$inits } } }
+            arms.push(std.meta.arm(mut b, pat, quote { $failed<$(ty)>($name, $made) }))
+        }
+        _ => ()
+    }
+}
+priv fn again(mut b: std.meta.Builder, fields: Vec<std.meta.Field>) -> (Vec<std.meta.PatField>, Vec<std.meta.FieldInit>) {
+    let pats: Vec<std.meta.PatField> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let name = std.meta.numbered("e_", i)
+        pats.push(std.meta.PatField { name: fields[i].name.clone(), pat: std.meta.bind_pat(mut b, name) })
+        inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: std.meta.local(mut b, name) })
+    }
+    (pats, inits)
+}
+
+/// One operation of `layer {T}.Remote` or `{T}.Wasm`: write the request, then read the answer or the failure.
+priv fn near_op(mut b: std.meta.Builder, s: std.meta.Schema, op: std.meta.OpSig, contract: str, ask_with: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let error = std.meta.declared_use(s, "remote.Error")?
+    let tells = for e in op.sig.fails { if e.id == error.id { break true } } else { false }
+    let text = std.meta.declared_use(s, "remote.internal.text")?
+    let ask = std.meta.declared_use(s, if tells { ask_with.clone() } else { "${ask_with}_or_stop" })?
+    let value = std.meta.declared_use(s, if tells { "remote.internal.value" } else { "remote.internal.value_or_stop" })?
+    let args: Vec<std.meta.Expr> = []
+    for p in op.sig.params {
+        let ty = crossing(s, p.ty)
+        let x = std.meta.local(mut b, p.name)
+        args.push(quote { $text<$(ty)>($x) })
+    }
+    let name = op.sig.name.clone()
+    let sent = quote { $ask($name, $contract, [..$args]) }
+    if tells { sent = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: sent }) }
+    let reply = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "remote.internal.Reply")?, args: [] })
+    let steps: Vec<std.meta.Step> = [std.meta.Step.Let { name: "reply", ty: reply, value: sent }]
+    let got = std.meta.local(mut b, "reply")
+    for e in op.sig.fails {
+        let member = "fails.${std.meta.def_info(s, e).path}"
+        let ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: e, args: [] })
+        let read = quote { $value<$(ty)>($got.text) }
+        if tells { read = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read }) }
+        let raise = std.meta.push_expr(mut b, std.meta.ExprNode.Fail { value: read })
+        steps.push(std.meta.Step.Do { expr: quote { if $got.name == $member { $raise } else { () } } })
+    }
+    let tail = if is_unit(s, op.sig.return_type) { quote { () } } else {
+        let ty = crossing(s, op.sig.return_type)
+        let read = quote { $value<$(ty)>($got.text) }
+        if tells { std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read }) } else { read }
+    }
+    std.meta.seq(mut b, steps, tail)
+}
+
+/// One arm of `{T}.answer`: read the arguments, call the operation, write what it gave or raised.
+priv fn far_op(mut b: std.meta.Builder, s: std.meta.Schema, op: std.meta.OpSig) -> std.meta.Expr fails { std.meta.Refused } {
+    let arg = std.meta.declared_use(s, "remote.internal.arg")?
+    let ok = std.meta.declared_use(s, "remote.internal.ok")?
+    let done = std.meta.declared_use(s, "remote.internal.done")?
+    let failed = std.meta.declared_use(s, "remote.internal.failed")?
+    let unknown = std.meta.declared_use(s, "remote.internal.unknown")?
+    let call = std.meta.local(mut b, "call")
+    let steps: Vec<std.meta.Step> = []
+    let args: Vec<std.meta.CallArg> = []
+    for i in 0..op.sig.params.len() {
+        let p = op.sig.params[i].clone()
+        let ty = crossing(s, p.ty)
+        let name = std.meta.numbered("a_", i)
+        let read = quote { $arg<$(ty)>($call, $i) }
+        steps.push(std.meta.Step.Let { name: name.clone(), ty, value: std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: read }) })
+        args.push(std.meta.CallArg { convention: p.convention, value: std.meta.local(mut b, name) })
+    }
+    let run = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: s.target, type_args: [], has_member: true, member: op.sig.name.clone(), args })
+    if op.sig.fails.len() > 0 { run = std.meta.push_expr(mut b, std.meta.ExprNode.Propagate { value: run }) }
+    let tail = if is_unit(s, op.sig.return_type) {
+        steps.push(std.meta.Step.Do { expr: run })
+        quote { $done() }
+    } else {
+        let ty = crossing(s, op.sig.return_type)
+        quote { $ok<$(ty)>($run) }
+    }
+    if steps.len() == 0 && op.sig.fails.len() == 0 { return tail }
+    let body = std.meta.seq(mut b, steps, tail)
+    let arms: Vec<std.meta.MatchArm> = []
+    for e in op.sig.fails { failure_arms(mut b, s, failed, e, mut arms) }
+    if op.sig.params.len() > 0 {
+        let bad = std.meta.bind_pat(mut b, "bad")
+        let what = std.meta.local(mut b, "bad")
+        arms.push(std.meta.arm(mut b, bad, quote { $unknown($what) }))
+    }
+    std.meta.push_expr(mut b, std.meta.ExprNode.Try { body, arms, pass_on: false })
+}
+
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Service { ops, mounts, .. } = info.shape else { fail refuse("", "`remote.Api` is for a service") }
+    if mounts.len() > 0 { fail refuse(mounts[0].name, "a service that holds another service can't be called from the other side") }
+    let contract = contract_of(s, ops)?
+    let b = std.meta.builder(s)
+    let layers: Vec<std.meta.Item> = []
+    for (label, service, ask) in [("Wasm", "remote.Module", "remote.internal.ask_module"), ("Remote", "remote.Carrier", "remote.internal.ask")] {
+        let near: Vec<std.meta.ImplFn> = []
+        for op in ops { near.push(std.meta.ImplFn { name: op.sig.name.clone(), overflow: .Default, body: near_op(mut b, s, op, contract, ask)? }) }
+        let through = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, service)?, args: [] })
+        layers.push(std.meta.Item.Layer { name: "${info.name}.$label", params: [], needs: [through], ops: near })
+    }
+
+    let open = std.meta.declared_use(s, "remote.internal.open")?
+    let missing = std.meta.declared_use(s, "remote.internal.missing")?
+    let request = std.meta.param(mut b, 0)
+    let arms: Vec<std.meta.MatchArm> = []
+    for op in ops {
+        let pat = std.meta.str_pat(mut b, op.sig.name)
+        arms.push(std.meta.arm(mut b, pat, far_op(mut b, s, op)?))
+    }
+    let wild = std.meta.wild_pat(mut b)
+    let call = std.meta.local(mut b, "call")
+    arms.push(std.meta.arm(mut b, wild, quote { $missing($call) }))
+    let result = std.meta.declared_use(s, "std.Result")?
+    let chosen = quote { match $call.op { ..$arms } }
+    let call_pat = std.meta.bind_pat(mut b, "call")
+    let reply_pat = std.meta.bind_pat(mut b, "reply")
+    let reply = std.meta.local(mut b, "reply")
+    let opened = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: result, variant: "Ok", fields: [std.meta.PatField { name: "value", pat: call_pat }] })
+    let turned_away = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: result, variant: "Err", fields: [std.meta.PatField { name: "error", pat: reply_pat }] })
+    let first = std.meta.arm(mut b, opened, chosen)
+    let second = std.meta.arm(mut b, turned_away, reply)
+    let answer = quote { match $open($request, $contract) { ..$([first, second]) } }
+
+    let text = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let target = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    layers.push(std.meta.Item.Fn {
+        name: "${info.name}.answer", return_type: text, needs: [target], overflow: .Default, body: answer,
+        params: [std.meta.ParamSig { name: "request", ty: text, convention: .Read, attrs: [], refined: .None }],
+    })
+    std.meta.items(b, layers)
+}
+
+@budget(max_steps: 12000000)
+pub fn derive_api(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}

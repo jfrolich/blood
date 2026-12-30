@@ -1,0 +1,8 @@
+/// `js.bind`: writes Blood bindings for an npm package from its TypeScript types. It is itself
+/// compiled with `blood build --emit js`, since TypeScript's compiler is JavaScript.
+Package {
+    name: "js.bind"
+    src: "."
+    caps: []
+    deps: [Dep { name: "js" }]
+}

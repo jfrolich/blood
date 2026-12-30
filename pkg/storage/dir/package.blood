@@ -1,0 +1,7 @@
+/// `storage.dir`: keeps the texts of `storage` in a directory, one file for each.
+Package {
+    name: "storage.dir"
+    src: "."
+    caps: [.Fs]
+    deps: [Dep { name: "storage" }]
+}

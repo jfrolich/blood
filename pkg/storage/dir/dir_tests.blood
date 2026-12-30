@@ -1,0 +1,26 @@
+/// `storage.dir.Files` over files in memory.
+namespace storage.dir.tests
+
+test "texts live in one file each, and no key leaves the directory" {
+    provide { std.sys.MemFs, storage.dir.Files("/data/kept") } {
+        assert storage.Store.get("draft")? == .None
+        storage.Store.remove("draft")?
+        let keys = ["", "draft", "Draft", "../out", "a/b", "é %2f", "%2f"]
+        for k in keys { storage.Store.set(k, "text of $k")? }
+        for k in keys { assert storage.Store.get(k)? == .Some("text of $k") }
+        assert std.sys.Fs.list("/data")?.len() == 1 && std.sys.Fs.list("/data/kept")?.len() == keys.len()
+        storage.Store.set("draft", "new")?
+        storage.Store.remove("Draft")?
+        assert storage.Store.get("draft")? == .Some("new") && storage.Store.get("Draft")? == .None
+    }
+}
+
+test "a file that isn't text is unavailable, not lost" {
+    provide { std.sys.MemFs, storage.dir.Files("/data") } {
+        storage.Store.set("a", "x")?
+        let file = std.sys.Fs.list("/data")?[0].name.clone()
+        std.sys.Fs.write("/data/$file", [255u8])?
+        let said = try { storage.Store.get("a")?; "read it" } catch { storage.Error.Unavailable { detail } => detail, storage.Error.Full => "full" }
+        assert said.contains("isn't text")
+    }
+}

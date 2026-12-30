@@ -1,0 +1,148 @@
+/// `http.Client` where JavaScript runs, so that one function asks a server from a page and from a native
+/// program:
+///
+/// ```blood
+/// pub fn planet(id: u32) -> Planet needs { http.Client } fails { http.ClientError } {
+///     http.Client.get("https://example.com/planets/$id")?.json<Planet>()?
+/// }
+/// provide { http.web.Fetch } { .. }
+/// ```
+namespace http.web
+
+/// Asks with `fetch`. When the task that waits is stopped, its request is too.
+///
+/// The browser decides some things itself. It follows redirects, so [[http.Client.Redirects]] has nothing
+/// to do. It adds and hides cookies, leaves out headers a page may not set, such as `Host`, and only
+/// answers for another site when that site allows it. It can also ask the page's own server with a URL
+/// such as `/planets/3`. Of a request's timeouts, `connect_ms` and `headers_ms` count as one, because
+/// `fetch` doesn't tell when it is connected.
+pub layer Fetch: http.Client needs { std.tasks.Tasks } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { open_one(req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.parts(issuer(), handle) else { fail no_body() }
+        read_some(slot, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.unpack(issuer(), move handle) else { fail no_body() }
+        let .Some(body) = bodies().take(slot) else { fail no_body() }
+        leave(body.reader)
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let most = if max_in_flight == 0 { http.CLIENT_DEFAULT_BATCH_MAX_IN_FLIGHT } else { max_in_flight }
+        let next = std.sync.Atomic.new<u64>(0)
+        let kept = std.sync.Atomic.new<u64>(0)
+        let done: Vec<(u64, Result<http.ClientResponse, http.ClientError>)> = []
+        scope {
+            let lanes = [fork { lane(reqs, next, kept) } for _ in 0..std.num.min(most, reqs.len())]
+            for l in move lanes { done.append_move(l.join_ok()) }
+        }
+        done.sort_by { a, b => a.0.cmp(b.0) }
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for (_, r) in move done { out.push(move r) }
+        out
+    }
+}
+
+/// A response whose body is still open.
+priv struct Body { reader: Reader, piece: js.Bytes, at: u64, until: f64, idle_ms: u64, method: http.Method, url: str }
+/// The open bodies by number. They are kept for the whole module, so that the layer has no state of its
+/// own and a component gives the same one on every render.
+@derive(Copy)
+priv struct Bodies { priv raw: u32 }
+priv fn new_bodies() -> Bodies { js.expr("new Map()") }
+priv fn bodies() -> Bodies { js.once { => new_bodies() } }
+priv fn Bodies.get(b: Bodies, slot: u32) -> Option<Body> { js.expr("#0.get(#1)") }
+priv fn Bodies.put(b: Bodies, slot: u32, body: Body) { js.expr("#0.set(#1, #2)") }
+priv fn Bodies.take(b: Bodies, slot: u32) -> Option<Body> { js.expr("((all, slot) => { const one = all.get(slot); all.delete(slot); return one; })(#0, #1)") }
+priv fn issuer() -> http.BodyMintCap { js.once { => http.next_client_issuer() } }
+
+@derive(Copy)
+priv struct Reader { priv raw: u32 }
+priv fn reader_of(r: js.Response) -> Reader { js.expr("#0.body?.getReader()") }
+priv fn next(r: Reader) -> Option<js.Bytes> needs { std.tasks.Tasks } fails { js.Error } { js.expr("(#0 ? #0.read().then((x) => x.value) : Promise.resolve())", wait: true) }
+/// Tells the server that nobody reads on.
+priv fn leave(r: Reader) { js.expr("#0?.cancel().catch(() => {})") }
+priv fn cut(b: js.Bytes, from: u64, to: u64) -> Vec<u8> { js.expr("Array.from(#0.subarray(#1, #2))", pure: true) }
+priv fn no_bytes() -> js.Bytes { js.expr("new Uint8Array(0)", pure: true) }
+
+// A header is a byte for each character in JavaScript.
+priv fn header_text(bytes: [u8]) -> str { js.expr("#0.map((b) => String.fromCharCode(b)).join('')", pure: true) }
+priv fn header_bytes(text: str) -> Vec<u8> { js.expr("Array.from(#0, (c) => c.charCodeAt(0))", pure: true) }
+priv fn headers_of(r: js.Response) -> Vec<(str, str)> { js.expr("[...#0.headers]", pure: true) }
+priv fn ask(url: str, method: str, headers: Vec<(str, str)>, body: js.Value) -> js.Response needs { std.tasks.Tasks } fails { js.Error } {
+    js.expr("fetch(#0, { method: #1, headers: #2, body: #3, signal: #signal })", wait: true)
+}
+/// Milliseconds since the page started.
+priv fn ticks() -> f64 { js.expr("performance.now()") }
+
+priv fn no_body() -> http.ClientError { http.invalid_body_handle_error(.Get, "", "it is closed, or another http.Client opened it") }
+
+priv fn open_one(req: http.ClientRequest) -> http.OpenedResponse needs { std.tasks.Tasks } fails { http.ClientError } {
+    let t = req.timeout
+    let until = if t.total_ms == 0 { std.f64.INFINITY } else { ticks() + t.total_ms.to_f64() }
+    let headers = [(h.name.clone(), header_text(h.value)) for h in req.headers.entries()]
+    if !req.headers.contains("content-type") && req.body.default_content_type() is .Some(kind) { headers.push(("content-type", kind)) }
+    let body: js.Value = match req.body { .Empty => js.unset(), .Bytes { data } => js.Value.of(js.Bytes.of(data)), .Text { data } | .Json { data } => js.Value.of(data) }
+    let r = within(req.method, req.url, if t.connect_ms == 0 || t.headers_ms == 0 { 0 } else { t.connect_ms + t.headers_ms }, .Header, until, false) { =>
+        try ask(req.url, http.method_name(req.method), headers, body)
+    }?
+    let got = http.ClientHeaders.new()
+    // A browser gives no header that isn't valid.
+    for (name, value) in headers_of(r) { got.append_bytes(name, header_bytes(value)) ?? () }
+    let slot = std.sync.next_unique_id().to_u32()
+    bodies().put(slot, Body { reader: reader_of(r), piece: no_bytes(), at: 0, until, idle_ms: t.idle_ms, method: req.method, url: req.url.clone() })
+    http.OpenedResponse.new(r.status().to_u16(), got, http.BodyHandle.mint(issuer(), slot, 0))
+}
+
+priv fn read_some(slot: u32, most: u64) -> http.ClientBodyChunk needs { std.tasks.Tasks } fails { http.ClientError } {
+    let body = bodies().get(slot) ?? fail no_body()
+    while body.at == body.piece.len() {
+        let piece = within(body.method, body.url, body.idle_ms, .Idle, body.until, true) { => try next(body.reader) }? ?? return http.ClientBodyChunk { done: true }
+        body.piece = piece
+        body.at = 0
+    }
+    let end = std.num.min(body.piece.len(), std.u64.saturating_add(body.at, most))
+    let data = cut(body.piece, body.at, end)
+    body.at = end
+    bodies().put(slot, body)
+    http.ClientBodyChunk { data }
+}
+
+/// Waits for `f` until `ms` have passed or the time of the whole request is up.
+priv fn within<T: std.Storable>(method: http.Method, url: str, ms: u64, phase: http.TimeoutPhase, until: f64, reading: bool, f: () -> Result<T, js.Error> from {}) -> T needs { std.tasks.Tasks } fails { http.ClientError } {
+    let left = until - ticks()
+    let own = if ms == 0 { std.f64.INFINITY } else { ms.to_f64() }
+    let late: http.TimeoutPhase = if left < own { .Total } else { phase }
+    let wait = std.f64.min(left, own)
+    try { if wait == std.f64.INFINITY { f()? } else { with_timeout(std.time.millis(wait.max(0.0).ceil().to_i64())) { f() }? } } catch {
+        std.tasks.Timeout => fail http.ClientError.Request { method, url: url.clone(), kind: .Timeout { phase: late } }
+        js.Error { message, .. } => fail http.ClientError.Request { method, url: url.clone(), kind: if reading { .BodyRead { detail: message } } else { .Transport { detail: message } } }
+    }
+}
+
+/// Takes the next request of a batch until none is left.
+priv fn lane(reqs: [http.ClientRequest], next: std.sync.Atomic<u64>, kept: std.sync.Atomic<u64>) -> Vec<(u64, Result<http.ClientResponse, http.ClientError>)> needs { std.tasks.Tasks } {
+    let out: Vec<(u64, Result<http.ClientResponse, http.ClientError>)> = []
+    loop {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= reqs.len() { break }
+        out.push((i, try whole(reqs[i], kept)))
+    }
+    out
+}
+/// One request of a batch, whose bodies together stay under a limit.
+priv fn whole(req: http.ClientRequest, kept: std.sync.Atomic<u64>) -> http.ClientResponse needs { std.tasks.Tasks } fails { http.ClientError } {
+    let (status, headers, handle) = http.OpenedResponse.into_parts(open_one(req)?)
+    let .Some((slot, _)) = http.BodyHandle.unpack(issuer(), move handle) else { fail no_body() }
+    defer if bodies().take(slot) is .Some(body) { leave(body.reader) }
+    let out: Vec<u8> = []
+    errdefer { let _ = kept.fetch_sub(out.len(), .Relaxed) }
+    loop {
+        let others = kept.load(.Relaxed) - out.len()
+        let chunk = read_some(slot, http.client_batch_next_read(http.client_batch_budget(req, out.len(), others)))?
+        http.client_batch_append(req, status, headers, others, mut out, chunk.data)?
+        let _ = kept.fetch_add(chunk.data.len(), .Relaxed)
+        if chunk.done { break }
+    }
+    http.ClientResponse { status, headers, body: out, method: req.method, url: req.url.clone() }
+}

@@ -1,0 +1,82 @@
+/// The part of TypeScript's compiler API that reads types.
+namespace js.bind.ts
+
+/// TypeScript's type checker, on one file that nobody has to write to disk.
+@derive(Copy) pub struct Checker { priv raw: u32 }
+@derive(Copy) pub struct Type { priv raw: u32 }
+@derive(Copy) pub struct Symbol { priv raw: u32 }
+@derive(Copy) pub struct Signature { priv raw: u32 }
+
+priv fn compiler() -> js.Value { js.value("typescript", "default") }
+priv fn opened(ts: js.Value, source: str) -> Checker { js.expr("""
+((ts, text) => {
+  const name = `$${process.cwd()}/blood-bind.tsx`;
+  const options = { strict: true, noEmit: true, skipLibCheck: true, esModuleInterop: true, types: [], jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, target: ts.ScriptTarget.ES2022 };
+  const host = ts.createCompilerHost(options);
+  const { getSourceFile, fileExists } = host;
+  host.fileExists = (f) => f === name || fileExists(f);
+  host.getSourceFile = (f, ...more) => (f === name ? ts.createSourceFile(f, text, options.target, true) : getSourceFile(f, ...more));
+  const program = ts.createProgram([name], options, host);
+  return { ts, program, checker: program.getTypeChecker(), file: program.getSourceFile(name) };
+})(#0, #1)
+""") }
+/// Checks `source` as a file in the current folder, whose `node_modules` it imports from.
+pub fn open(source: str) -> Checker { opened(compiler(), source) }
+/// What is wrong with the file, each with TypeScript's number for it.
+pub fn Checker.errors(c: Checker) -> Vec<(u32, str)> { js.expr("((c) => c.program.getSemanticDiagnostics(c.file).map((d) => [d.code, c.ts.flattenDiagnosticMessageText(d.messageText, ' ')]))(#0)", pure: true) }
+/// The type of a `const` or a `type` the file declares.
+pub fn Checker.declared(c: Checker, name: str) -> Type { js.expr("((c, name) => { for (const s of c.file.statements) for (const d of s.declarationList?.declarations ?? [s]) if (d.name?.text === name) return c.checker.getTypeAtLocation(d.name); return c.checker.getAnyType(); })(#0, #1)", pure: true) }
+/// The type parameters of a `type` the file declares.
+pub fn Checker.params_of(c: Checker, name: str) -> Vec<Type> { js.expr("((c, name) => { for (const s of c.file.statements) if (s.name?.text === name) return (s.typeParameters ?? []).map((p) => c.checker.getTypeAtLocation(p)); return []; })(#0, #1)", pure: true) }
+
+/// Whether the type has one of the flags `ts.TypeFlags` calls `flag`.
+pub fn Checker.is(c: Checker, t: Type, flag: str) -> bool { js.expr("((c, t, flag) => (t.flags & c.ts.TypeFlags[flag]) !== 0)(#0, #1, #2)", pure: true) }
+pub fn Type.id(t: Type) -> u32 { js.expr("#0.id", pure: true) }
+/// The name the type was declared with, or an empty text.
+pub fn Type.name(t: Type) -> str { js.expr("((t) => ((t.aliasSymbol ?? t.symbol)?.name ?? '').replace(/^__.*/, ''))(#0)", pure: true) }
+/// The file that declares it.
+pub fn Type.home(t: Type) -> str { js.expr("((t) => (t.aliasSymbol ?? t.symbol)?.declarations?.[0]?.getSourceFile().fileName ?? '')(#0)", pure: true) }
+/// The members of a union, or the type itself.
+pub fn Type.parts(t: Type) -> Vec<Type> { js.expr("((t) => (t.isUnion() ? t.types : [t]))(#0)", pure: true) }
+/// The text of a literal type such as `"left"`.
+pub fn Type.literal(t: Type) -> str { js.expr("String(#0.value)", pure: true) }
+pub fn Checker.args(c: Checker, t: Type) -> Vec<Type> { js.expr("(#0.checker.getTypeArguments(#1) ?? [])", pure: true) }
+pub fn Checker.is_list(c: Checker, t: Type) -> bool { js.expr("#0.checker.isArrayType(#1)", pure: true) }
+pub fn Checker.is_tuple(c: Checker, t: Type) -> bool { js.expr("#0.checker.isTupleType(#1)", pure: true) }
+/// What a type that is still to be computed can be at most.
+pub fn Checker.bound(c: Checker, t: Type) -> Type { js.expr("((c, t) => { const b = c.checker.getBaseConstraintOfType(t); return !b || b === t ? c.checker.getUnknownType() : b; })(#0, #1)", pure: true) }
+/// The type without `null` and `undefined`.
+pub fn Checker.solid(c: Checker, t: Type) -> Type { js.expr("#0.checker.getNonNullableType(#1)", pure: true) }
+/// The type of the values of an object used as a dictionary.
+pub fn Checker.indexed(c: Checker, t: Type) -> Option<Type> { js.expr("#0.checker.getIndexTypeOfType(#1, 0)", pure: true) }
+
+pub fn Checker.fields(c: Checker, t: Type) -> Vec<Symbol> { js.expr("#0.checker.getPropertiesOfType(#1)", pure: true) }
+pub fn Checker.type_of(c: Checker, s: Symbol) -> Type { js.expr("#0.checker.getTypeOfSymbol(#1)", pure: true) }
+pub fn Symbol.name(s: Symbol) -> str { js.expr("#0.name", pure: true) }
+pub fn Symbol.home(s: Symbol) -> str { js.expr("(#0.declarations?.[0]?.getSourceFile().fileName ?? '')", pure: true) }
+pub fn Checker.is_optional(c: Checker, s: Symbol) -> bool { js.expr("((c, s) => (s.flags & c.ts.SymbolFlags.Optional) !== 0 || !!s.valueDeclaration && c.ts.isParameter(s.valueDeclaration) && c.checker.isOptionalParameter(s.valueDeclaration))(#0, #1)", pure: true) }
+/// Whether it is a parameter that stands for all the arguments that follow.
+pub fn Symbol.is_rest(s: Symbol) -> bool { js.expr("(#0.valueDeclaration?.dotDotDotToken !== undefined)", pure: true) }
+/// The start of its documentation, on one line.
+pub fn Checker.docs(c: Checker, s: Symbol) -> str { js.expr("((c, s) => c.ts.displayPartsToString(s.getDocumentationComment(c.checker)).split('\\n\\n')[0].replace(/\\s+/g, ' ').trim())(#0, #1)", pure: true) }
+
+pub fn Type.calls(t: Type) -> Vec<Signature> { js.expr("#0.getCallSignatures()", pure: true) }
+pub fn Type.makes(t: Type) -> Vec<Signature> { js.expr("#0.getConstructSignatures()", pure: true) }
+pub fn Signature.params(s: Signature) -> Vec<Symbol> { js.expr("#0.getParameters()", pure: true) }
+pub fn Signature.gives(s: Signature) -> Type { js.expr("#0.getReturnType()", pure: true) }
+/// The type parameters before the first that has to be of some kind, or none when a later one has
+/// no default to go by.
+pub fn Checker.free(c: Checker, s: Signature) -> Vec<Type> { js.expr("""
+((c, s) => {
+  const all = s.typeParameters ?? [];
+  const open = (t) => { const b = t.getConstraint(); return !b || (b.flags & c.ts.TypeFlags.Unknown) !== 0; };
+  const first = all.findIndex((t) => !open(t));
+  const n = first < 0 ? all.length : first;
+  return all.slice(n).every((t) => t.getDefault()) ? all.slice(0, n) : [];
+})(#0, #1)
+""", pure: true) }
+
+pub fn arguments() -> Vec<str> { js.expr("process.argv.slice(2)") }
+pub fn print(s: str) { js.expr("process.stdout.write(#0)") }
+/// Tells what went wrong, and ends the program as failed.
+pub fn quit(s: str) { js.expr("((s) => { process.stderr.write(s); process.exitCode = 1; })(#0)") }

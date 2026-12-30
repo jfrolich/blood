@@ -1,0 +1,11 @@
+/// `http.web`: `http.Client` over the `fetch` of a browser, Node or Bun. It opens no socket itself; the
+/// capabilities are those `http` asks for.
+Package {
+    name: "http.web"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "js" }
+    ]
+}

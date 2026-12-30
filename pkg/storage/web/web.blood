@@ -1,0 +1,25 @@
+/// Texts in the browser, kept for this site. A browser gives a site about 5 MB for them.
+namespace storage.web
+
+/// `localStorage`: kept until something removes it.
+pub layer Local: storage.Store {
+    fn get(key: str) -> Option<str> fails { storage.Error } { try { local_get(key)? } catch { e => fail refused(e) } }
+    fn set(key: str, text: str) fails { storage.Error } { try { local_set(key, text)? } catch { e => fail refused(e) } }
+    fn remove(key: str) fails { storage.Error } { try { local_remove(key)? } catch { e => fail refused(e) } }
+}
+/// `sessionStorage`: kept until the tab closes.
+pub layer Session: storage.Store {
+    fn get(key: str) -> Option<str> fails { storage.Error } { try { session_get(key)? } catch { e => fail refused(e) } }
+    fn set(key: str, text: str) fails { storage.Error } { try { session_set(key, text)? } catch { e => fail refused(e) } }
+    fn remove(key: str) fails { storage.Error } { try { session_remove(key)? } catch { e => fail refused(e) } }
+}
+priv fn local_get(key: str) -> Option<str> fails { js.Error } { js.expr("(localStorage.getItem(#0) ?? undefined)") }
+priv fn local_set(key: str, text: str) fails { js.Error } { js.expr("localStorage.setItem(#0, #1)") }
+priv fn local_remove(key: str) fails { js.Error } { js.expr("localStorage.removeItem(#0)") }
+priv fn session_get(key: str) -> Option<str> fails { js.Error } { js.expr("(sessionStorage.getItem(#0) ?? undefined)") }
+priv fn session_set(key: str, text: str) fails { js.Error } { js.expr("sessionStorage.setItem(#0, #1)") }
+priv fn session_remove(key: str) fails { js.Error } { js.expr("sessionStorage.removeItem(#0)") }
+
+priv fn refused(e: js.Error) -> storage.Error {
+    if e.name == "QuotaExceededError" { .Full } else { .Unavailable { detail: e.message.clone() } }
+}

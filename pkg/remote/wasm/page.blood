@@ -1,0 +1,23 @@
+/// The far end of a service in a Wasm module. The module is a package of its own that exports one
+/// function, `blood_answer`:
+///
+/// ```blood
+/// @export("blood_answer")
+/// pub fn answer(request: [u8]) needs { remote.wasm.Page } {
+///     remote.wasm.serve(request) { r => provide { calc.Here } { calc.Words.answer(r) } }
+/// }
+/// ```
+///
+/// Its `package.blood` says `ffi: Ffi { symbols: ["blood_answer"] }` and depends on `remote.wasm` with
+/// `allow_ffi: true`. The page names it with `js.wasm("native.answer")`, and `blood build --emit js`
+/// builds it.
+namespace remote.wasm
+
+/// What the page gives the module: a place to put its reply.
+pub extern service Page { fn reply(bytes: [u8]) = "blood_reply"; }
+
+/// Answers one request.
+pub fn serve(request: [u8], answer: (str) -> str) needs { Page } {
+    let reply = answer(std.bytes.to_str(request) ?? "")
+    Page.reply(reply)
+}

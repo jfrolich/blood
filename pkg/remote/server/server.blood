@@ -1,0 +1,21 @@
+/// The far end of a service on an HTTP server: one address that takes a `POST` for every operation.
+///
+/// ```blood
+/// layer App: http.App needs { shared.Notes } {
+///     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/rpc", 0)? }
+///     fn handle(mut req: http.Request) -> http.Response {
+///         if http.unmatched_response(req) is .Some(res) { return res }
+///         remote.server.reply(req) { r => shared.Notes.answer(r) }
+///     }
+/// }
+/// ```
+namespace remote.server
+
+/// Answers one request. It takes only `application/json`, which a page of another site can't send
+/// without asking this server first, so such a page can't make a signed-in visitor's browser call it.
+pub fn reply(req: http.Request, answer: (str) -> str) -> http.Response {
+    let kind = req.header("content-type") ?? ""
+    if (kind.split(";")[0].trim().ascii_lower_str()) != "application/json" { return http.Response.status(415) }
+    let text = std.bytes.to_str(req.body_bytes()) ?? return http.Response.status(400)
+    http.Response { status: 200, content_type: "application/json", headers: "", body: .Text(answer(text)) }
+}

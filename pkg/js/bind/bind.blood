@@ -1,0 +1,487 @@
+/// Bindings from TypeScript types. `node bind.js NAMESPACE MODULE EXPORT..` prints a Blood module for
+/// the exports it is asked for, such as `node bind.js app.charts recharts LineChart XAxis`. It reads
+/// the `.d.ts` files in `node_modules` of the current folder, with TypeScript 5 or 6 from there.
+///
+/// Every binding is ordinary Blood to read and edit. A type without a close match in Blood becomes
+/// `js.Value`.
+namespace js.bind
+
+priv const USAGE: str = "usage: node bind.js NAMESPACE MODULE EXPORT..\n"
+
+/// The program: it runs when the module loads.
+pub fn done() -> bool { js.once { => run(ts.arguments()) } }
+priv fn run(given: Vec<str>) -> bool {
+    if given.len() < 3 { ts.quit(USAGE); return false }
+    let names = [given[i].clone() for i in 2..given.len()]
+    let c = ts.open(source(given[1], names, [0 for _ in names]))
+    for (code, text) in c.errors() {
+        // A missing module, a missing export, or a module without types.
+        if code == 2307 || code == 2339 || code == 7016 { ts.quit("$text\n"); return false }
+    }
+    // A generic component is asked for its props with type parameters of the file's own.
+    let counts: Vec<u64> = []
+    for i in 0..names.len() {
+        let calls = c.declared("v$i").calls()
+        counts.push(if calls.len() == 0 { 0 } else { c.free(calls[0]).len() })
+    }
+    if (counts.any { n => n > 0 }) { c = ts.open(source(given[1], names, counts)) }
+    ts.print(module(c, given[0], given[1], names))
+    true
+}
+/// The file TypeScript checks: a constant and a props type for each export.
+priv fn source(module: str, names: Vec<str>, params: Vec<u64>) -> str {
+    let out: str = "import * as M from ${quoted(module)};\nimport type * as React from \"react\";\n"
+    for i in 0..names.len() {
+        let own = generic([letter(k) for k in 0..params[i]])
+        out.push("export const v$i = M.${names[i]};\nexport type P$i$own = React.ComponentProps<typeof M.${names[i]}$own>;\n")
+    }
+    out.push("export type Html = React.ComponentProps<\"div\">;\nexport type Svg = React.ComponentProps<\"svg\">;\n")
+    out
+}
+
+/// What is written so far.
+priv struct Out {
+    c: ts.Checker
+    text: str = ""
+    /// The types it may use, by name, and the letters of the type parameters in reach.
+    defs: Vec<(str, str)> = []
+    letters: Map<u32, str> = Map.new()
+    taken: Set<str> = Set.new()
+    /// The Blood type for a TypeScript one, by its number, and those being written.
+    made: Map<u32, str> = Map.new()
+    open: Vec<u32> = []
+    /// The name of an enum by its variants, so that a union written twice is one.
+    unions: Map<str, str> = Map.new()
+    /// The names of what every element takes.
+    html: Set<str>
+    svg: Set<str>
+}
+
+priv fn module(c: ts.Checker, namespace_: str, from: str, names: Vec<str>) -> str {
+    let o = Out { c, html: names_of(c, "Html"), svg: names_of(c, "Svg") }
+    for n in names { let _ = o.taken.insert("${pascal(export_word(from, n))}Props") }
+    for i in 0..names.len() { export(mut o, from, names[i], c.declared("v$i"), c.declared("P$i"), c.params_of("P$i")) }
+    // Only the types something mentions.
+    let text = o.text.clone()
+    let used: Vec<bool> = [false for _ in o.defs]
+    let more = true
+    while more {
+        more = false
+        for i in 0..o.defs.len() { if !used[i] && mentions(text, o.defs[i].0) { used[i] = true; more = true; text.push(o.defs[i].1) } }
+    }
+    let types = std.text.join([o.defs[i].1.clone() for i in 0..o.defs.len() if used[i]], "")
+    "/// Bindings for `$from`, written by `js.bind` from its TypeScript types.\nnamespace $namespace_\n$types${o.text}"
+}
+priv fn names_of(c: ts.Checker, name: str) -> Set<str> {
+    let out = Set.new<str>()
+    for s in c.fields(c.declared(name)) { let _ = out.insert(s.name()) }
+    out
+}
+/// Whether `word` stands on its own in the text.
+priv fn mentions(text: str, word: str) -> bool {
+    let at: u64 = 0
+    loop {
+        at = std.text.find_from(text, word, at) ?? return false
+        let end = at + word.len()
+        if !(at > 0 && is_letter(text.byte(at - 1))) && !(end < text.len() && is_letter(text.byte(end))) { return true }
+        at = end
+    }
+}
+priv fn letter(i: u64) -> str { "TUVWXY"[i % 6..i % 6 + 1].clone() }
+priv fn generic(letters: Vec<str>) -> str { if letters.len() == 0 { "" } else { "<${std.text.join(letters, ", ")}>" } }
+/// The type parameters a definition uses, `<T>`.
+priv fn generics_in(o: Out, text: str) -> str { generic([l.clone() for l in o.letters.values_view() if mentions(text, l)]) }
+
+/// `Dialog.Root` as `dialog_root`, and the default export by the name of its module.
+priv fn export_word(from: str, name: str) -> str { snake(if name == "default" { from[(std.text.rfind(from, "/") ?? 0)..from.len()].clone() } else { name.clone() }) }
+
+priv fn export(mut o: Out, from: str, name: str, t: ts.Type, props: ts.Type, params: Vec<ts.Type>) {
+    let c = o.c
+    o.letters.clear()
+    let word = export_word(from, name)
+    let last = name[last_dot(name)..name.len()].clone()
+    let upper = name == "default" || is_type_name(last) || name.contains(".")
+    let makes = t.makes()
+    let calls = t.calls()
+    let is_class = makes.len() > 0 && !(c.fields(makes[0].gives()).any { f => f.name() == "props" })
+    let is_hook = last.starts_with("use") && last.len() > 3 && last.byte(3) >= 'A' && last.byte(3) <= 'Z'
+    if is_class { return class(mut o, from, name, word, makes[0]) }
+    // React gives the types of what it makes without a call signature, such as a `memo`.
+    let is_component = upper && !is_hook && (makes.len() > 0 || calls.len() > 0 && calls[0].params().len() < 3 && is_drawn(c, calls[0].gives()))
+    if is_component {
+        for i in 0..params.len() { o.letters.insert(params[i].id(), letter(i)) }
+        let before = o.clone()
+        let idle = component(mut o, from, name, word, props)
+        if idle.len() == 0 { return }
+        o = before
+        for id in idle { let _ = o.letters.remove(id) }
+        let _ = component(mut o, from, name, word, props)
+        return
+    }
+    if calls.len() == 0 {
+        let ty = blood_type(mut o, t, pascal(word), 0)
+        o.text.push("\npub fn ${ident(word)}() -> $ty { js.value(${quoted(from)}, ${quoted(name)}) }\n")
+        return
+    }
+    let free = c.free(calls[0])
+    for i in 0..free.len() { o.letters.insert(free[i].id(), letter(i)) }
+    let (takes, gives) = signature(mut o, calls[0], pascal(word))
+    let needs = if is_hook { " needs { react.Hooks }" } else { "" }
+    let doc = if is_hook { "" } else { "/// Taken to act on something outside: add `pure: true` if it only computes.\n" }
+    let all = std.text.join(takes, ", ")
+    o.text.push("\n${doc}pub fn ${ident(word)}${generics_in(o, "$all $gives")}($all)${arrow(gives)}$needs { js.import(${quoted(from)}, ${quoted(name)}) }\n")
+}
+priv fn arrow(gives: str) -> str { if gives == "()" { "" } else { " -> $gives" } }
+/// Whether React can draw a value of this type.
+priv fn is_drawn(c: ts.Checker, t: ts.Type) -> bool { t.parts().any { p => p.name() == "ReactElement" || p.name() == "Element" || p.name() == "ReactPortal" || c.is(p, "Null") } }
+
+/// The type of an argument: for one that stands for several, of the first.
+priv fn param_type(c: ts.Checker, p: ts.Symbol) -> ts.Type {
+    let t = c.type_of(p)
+    if p.is_rest() && c.args(t).len() > 0 { c.args(t)[0] } else { t }
+}
+priv fn signature(mut o: Out, s: ts.Signature, hint: str) -> (Vec<str>, str) {
+    let c = o.c
+    let takes: Vec<str> = []
+    let i: u64 = 0
+    for p in s.params() {
+        let name = snake(p.name())
+        if !is_word(name) { name = "arg$i" }
+        i += 1
+        let ty = blood_type(mut o, param_type(c, p), "$hint${pascal(name)}", 0)
+        takes.push("${ident(name)}: $ty${if c.is_optional(p) || p.is_rest() { " = js.unset()" } else { "" }}")
+    }
+    let gives = result_type(mut o, s.gives(), "${hint}Result", 0)
+    (takes, gives)
+}
+/// `Promise<T>` stays a promise, and a function called for its effect gives nothing.
+priv fn result_type(mut o: Out, t: ts.Type, hint: str, depth: u32) -> str {
+    let c = o.c
+    for p in t.parts() { if c.is(p, "Void") { return "()" } }
+    if c.is(t, "Undefined") || c.is(t, "Never") || c.is(t, "Null") { return "()" }
+    // Blood reads one but doesn't make one.
+    if is_built_in(t, "ReadableStream") { return "js.Stream<${item_type(mut o, t, hint, depth)}>" }
+    optional(mut o, t, hint, depth)
+}
+priv fn item_type(mut o: Out, t: ts.Type, hint: str, depth: u32) -> str {
+    let inside = o.c.args(t)
+    if inside.len() == 0 { "js.Value" } else { optional(mut o, inside[0], "${hint}Item", depth + 1) }
+}
+/// Whether `t` is the type `name` of the language.
+priv fn is_built_in(t: ts.Type, name: str) -> bool { t.name() == name && t.home().contains("typescript/lib/") }
+/// A type JavaScript may leave out where Blood reads it.
+priv fn optional(mut o: Out, t: ts.Type, hint: str, depth: u32) -> str {
+    let c = o.c
+    let ty = blood_type(mut o, t, hint, depth)
+    if ty != "js.Value" && (t.parts().any { p => c.is(p, "Undefined") || c.is(p, "Null") }) { "Option<$ty>" } else { ty }
+}
+
+priv fn class(mut o: Out, from: str, name: str, word: str, make: ts.Signature) {
+    let c = o.c
+    let own = fresh(mut o, pascal(word))
+    let made = make.gives()
+    o.made.insert(made.id(), own.clone())
+    let (takes, _) = signature(mut o, make, own)
+    let more: str = ""
+    for f in c.fields(made) {
+        let calls = c.type_of(f).calls()
+        let method = snake(f.name())
+        if calls.len() == 0 || !is_word(method) || f.name().starts_with("_") || f.name().starts_with("#") { continue }
+        let (args, gives) = signature(mut o, calls[0], "$own${pascal(method)}")
+        let places = std.text.join(["#${i + 1}" for i in 0..args.len()], ", ")
+        let all: Vec<str> = ["it: $own"]
+        all.append_move(args)
+        more.push("pub fn $own.${ident(method)}(${std.text.join(all, ", ")})${arrow(gives)} { js.expr(\"#0.${f.name()}($places)\") }\n")
+    }
+    o.text.push("\n@derive(Copy)\npub struct $own { priv raw: u32 }\npub fn $own.make(${std.text.join(takes, ", ")}) -> $own { js.construct(${quoted(from)}, ${quoted(name)}) }\n$more")
+}
+
+/// Writes a component, and gives back the type parameters that tie nothing together: those that only
+/// one prop mentions, and only in a function.
+priv fn component(mut o: Out, from: str, name: str, word: str, props: ts.Type) -> Vec<u32> {
+    let c = o.c
+    let own = "${pascal(word)}Props"
+    let fields = c.fields(props)
+    // An element's own attributes come from `pkg/react` when the component takes them all.
+    let plain = [f for f in fields if f.home().contains("@types/react/") && f.name() != "children"]
+    let is_svg = plain.any { f => f.name() == "strokeWidth" }
+    let as_element = plain.len() > 40
+    let body: str = ""
+    let left: Vec<str> = []
+    let children: Option<bool> = .None
+    let required = false
+    let types: Vec<str> = []
+    for f in fields {
+        let n = f.name()
+        if n == "key" || as_element && f.home().contains("@types/react/") && n != "children" && (o.html.contains(n) || o.svg.contains(n)) { continue }
+        let t = c.type_of(f)
+        let may_miss = c.is_optional(f)
+        if n == "children" && !(t.parts().all { p => p.calls().len() > 0 || c.is(p, "Undefined") }) { children = .Some(may_miss); continue }
+        let (field, known) = field_name(n)
+        if !known { left.push("`$n`"); continue }
+        let ty = if n == "ref" { "react.Ref<js.Node>" } else { blood_type(mut o, t, "${pascal(word)}${pascal(snake(n))}", 0) }
+        body.push("${doc_line(c, f)}    ${ident(field)}: $ty${if may_miss { " = js.unset()" } else { "" }}\n")
+        types.push(ty)
+        if !may_miss { required = true }
+    }
+    body.push("    key: str = js.unset()\n${unspelled(left)}")
+    let of = generics_in(o, body)
+    // A prop that may be left out needs a type that may be dropped.
+    o.text.push("\npub struct $own${generic(["$l: Discard" for l in o.letters.values_view() if mentions(of, l)])} {\n$body}\n")
+    let attrs = if !as_element { "" } else if is_svg { ", a: react.SvgAttrs = react.SvgAttrs {}" } else { ", a: react.Attrs = react.Attrs {}" }
+    let takes = "mut u: react.Ui, p: $own$of${if required { "" } else { " = $own$of {}" }}$attrs"
+    let call = "react.component(${quoted(from)}, ${quoted(name)})"
+    // `x` without children and `x_with` for a block of them, as the tags of `pkg/react` are named.
+    if !(children is .Some(false)) { o.text.push("pub fn ${ident(word)}$of($takes) { $call }\n") }
+    if children is .Some(may_miss) { o.text.push("pub fn ${if may_miss { "${word}_with" } else { ident(word) }}$of($takes, children: (mut react.Ui) -> ()) { $call }\n") }
+    [id for (id, l) in o.letters.entries() if types.count({ t => mentions(t, l) }) < 2 && !(types.any { t => t == l || t.starts_with("Vec<") && mentions(t, l) })]
+}
+/// The properties whose names no field of Blood is printed as.
+priv fn unspelled(left: Vec<str>) -> str { if left.len() == 0 { "" } else { "    // Left out, since no field name gives them: ${std.text.join(left, ", ")}\n" } }
+priv fn doc_line(c: ts.Checker, f: ts.Symbol) -> str {
+    let doc = c.docs(f)
+    if doc.is_empty() { return "" }
+    if doc.contains(". ") { doc = "${doc.split(". ")[0]}." }
+    if doc.char_count() > 110 {
+        let cut: str = ""
+        let n: u64 = 0
+        for ch in doc.chars() { if n < 107 { cut.push_scalar(ch) }; n += 1 }
+        doc = "$cut..."
+    }
+    "    /// $doc\n"
+}
+
+// Types.
+
+/// Events of React, by the kind `pkg/react` gives each.
+priv const EVENTS: str = " MouseEvent PointerEvent DragEvent WheelEvent TouchEvent KeyboardEvent ChangeEvent FocusEvent ClipboardEvent CompositionEvent AnimationEvent TransitionEvent ToggleEvent "
+/// How deep a struct inside a struct inside a prop is written out, and the most fields such a struct
+/// has: a bigger one is a part of the library, not a value to write.
+priv const DEEP: u32 = 2
+priv const WIDE: u64 = 16
+/// Where a type that contains itself without a struct of its own ends.
+priv const TOO_DEEP: u32 = 6
+
+/// The Blood type for `t`, without what makes it optional. `hint` names a type that has no name.
+priv fn blood_type(mut o: Out, t: ts.Type, hint: str, depth: u32) -> str {
+    let c = o.c
+    let parts = [p for p in t.parts() if !(c.is(p, "Undefined") || c.is(p, "Null") || c.is(p, "Void"))]
+    if parts.len() == 0 || depth > TOO_DEEP { return "js.Value" }
+    if parts.len() > 1 { return union(mut o, t, parts, hint, depth) }
+    let one = parts[0]
+    if c.is(one, "Any") || c.is(one, "Unknown") { return "js.Value" }
+    if c.is(one, "BooleanLike") { return "bool" }
+    if c.is(one, "StringLike") { return "str" }
+    if c.is(one, "NumberLike") { return "f64" }
+    if o.letters.lookup(one.id()) is .Some(l) { return l }
+    if c.is(one, "TypeParameter") || c.is(one, "Conditional") || c.is(one, "IndexedAccess") || c.is(one, "Substitution") { return blood_type(mut o, c.bound(one), hint, depth + 1) }
+    if !(c.is(one, "Object") || c.is(one, "Intersection")) { return "js.Value" }
+    let name = one.name()
+    let home = one.home()
+    if home.contains("@types/react/") {
+        if name == "CSSProperties" { return "react.Style" }
+        if name == "ReactElement" || name == "ReactPortal" || name == "Element" { return "react.Element" }
+        if name == "FormEvent" || name == "SubmitEvent" { return "react.Event<react.Submit>" }
+        if EVENTS.contains(" $name ") { return "react.Event<react.${name[0..name.len() - 5]}>" }
+        if name.ends_with("Event") { return "react.Event" }
+    }
+    if c.is_list(one) { let inside = c.args(one); return if inside.len() == 0 { "js.Value" } else { "Vec<${optional(mut o, inside[0], "${hint}Item", depth + 1)}>" } }
+    if c.is_tuple(one) {
+        let inside = c.args(one)
+        return if inside.len() < 2 || inside.len() > 4 { "js.Value" } else { "(${std.text.join([optional(mut o, x, "${hint}Item", depth + 1) for x in inside], ", ")})" }
+    }
+    let of_language = home.contains("typescript/lib/")
+    if of_language {
+        if name == "Promise" { let inside = c.args(one); return if inside.len() == 0 { "js.Value" } else { let of = result_type(mut o, inside[0], hint, depth + 1); "js.Promise<$of>" } }
+        let items = if " Iterable IterableIterator Generator IteratorObject ".contains(" $name ") { "js.Iterable" } else if " AsyncIterable AsyncIterableIterator AsyncGenerator AsyncIteratorObject ".contains(" $name ") { "js.Stream" } else { "" }
+        if !items.is_empty() { return "$items<${item_type(mut o, one, hint, depth)}>" }
+        if name.ends_with("Element") || name == "Node" { return "js.Node" }
+        if name == "Response" { return "js.Response" }
+        if name == "Uint8Array" { return "js.Bytes" }
+        if name == "FormData" { return "react.FormData" }
+        if !" Record Pick Omit Partial Readonly Required ".contains(" $name ") { return "js.Value" }
+    }
+    let calls = one.calls()
+    if calls.len() > 0 { return function(mut o, calls[0], hint, depth) }
+    if one.makes().len() > 0 { return "js.Value" }
+    if o.made.lookup(one.id()) is .Some(known) { return known }
+    let fields = c.fields(one)
+    if (fields.all { f => c.is_optional(f) || f.name() == "toString" || f.name() == "valueOf" }) && (fields.len() == 0 || c.indexed(one).is_some()) { return if c.indexed(one) is .Some(of) { let inside = optional(mut o, of, "${hint}Value", depth + 1); "js.Record<$inside>" } else { "js.Value" } }
+    if depth > DEEP || fields.len() > WIDE || (fields.all { f => !field_name(f.name()).1 }) || o.open.contains(one.id()) { return "js.Value" }
+    structure(mut o, one, fields, if is_type_name(name) && !of_language { name } else { hint.clone() }, depth)
+}
+/// An object with known fields. JavaScript may leave an optional one out, so it is an `Option`.
+priv fn structure(mut o: Out, t: ts.Type, fields: Vec<ts.Symbol>, name: str, depth: u32) -> str {
+    let c = o.c
+    let own = fresh(mut o, name)
+    o.open.push(t.id())
+    let body: str = ""
+    let left: Vec<str> = []
+    for f in fields {
+        let (field, known) = field_name(f.name())
+        if !known { left.push("`${f.name().replace("\n", " ")}`"); continue }
+        let inner = "$own${pascal(snake(f.name()))}"
+        let ty = if c.is_optional(f) { "Option<${blood_type(mut o, c.type_of(f), inner, depth + 1)}>" } else { optional(mut o, c.type_of(f), inner, depth + 1) }
+        body.push("    ${ident(field)}: $ty${if ty.starts_with("Option<") { " = .None" } else { "" }}\n")
+    }
+    let _ = o.open.try_pop()
+    body.push(unspelled(left))
+    let whole = "$own${generics_in(o, body)}"
+    o.made.insert(t.id(), whole.clone())
+    o.defs.push((own, "\npub struct $whole {\n$body}\n"))
+    whole
+}
+/// A function. Two arguments are as many as a Blood callback takes, and JavaScript allows fewer.
+priv fn function(mut o: Out, s: ts.Signature, hint: str, depth: u32) -> str {
+    let c = o.c
+    let takes: Vec<str> = []
+    for p in s.params() { if takes.len() < 2 { takes.push(optional(mut o, param_type(c, p), "$hint${pascal(snake(p.name()))}", depth + 1)) } }
+    let made = s.gives()
+    // A callback that yields to the library.
+    let gives = if is_built_in(made, "Generator") && c.args(made).len() > 1 { "js.Generator<${result_type(mut o, c.args(made)[1], "${hint}Result", depth + 1)}>" } else { result_type(mut o, made, "${hint}Result", depth + 1) }
+    "js.Fn<fn(${std.text.join(takes, ", ")}) -> $gives>"
+}
+
+/// A union: an enum of texts, or one whose value is its payload alone.
+priv fn union(mut o: Out, whole: ts.Type, given: Vec<ts.Type>, hint: str, depth: u32) -> str {
+    let c = o.c
+    let own_name = is_type_name(whole.name()) && !whole.home().contains("typescript/lib/")
+    let want = if own_name { whole.name() } else { hint.clone() }
+    // Objects told apart by a text they all have are one struct of what they have in common.
+    if (given.all { p => c.is(p, "Object") && o.letters.lookup(p.id()) is .None && !c.is_list(p) && p.calls().len() == 0 }) {
+        let both = c.solid(whole)
+        let shared = c.fields(both)
+        if shared.len() <= WIDE && (shared.any { f => c.type_of(f).parts().all { p => c.is(p, "StringLiteral") } }) {
+            if o.made.lookup(both.id()) is .Some(known) { return known }
+            return structure(mut o, both, shared, want, depth)
+        }
+    }
+    let parts = given.clone()
+    let variants: Vec<(str, str)> = []
+    // Everything React can draw is one kind of value.
+    if (parts.any { p => p.name() == "ReactPortal" }) {
+        parts = [p for p in given if !(c.is(p, "StringLike") || c.is(p, "NumberLike") || c.is(p, "BigIntLike") || c.is(p, "BooleanLike") || " ReactPortal ReactElement Iterable Promise ".contains(" ${p.name()} "))]
+        variants.push(("Drawn", "react.Element"))
+    }
+    let texts: Vec<str> = []
+    let any_text = false
+    let others: Vec<ts.Type> = []
+    for p in parts {
+        if c.is(p, "StringLiteral") { texts.push(p.literal()) }
+        else if c.is(p, "StringLike") { any_text = true }
+        else if c.is(p, "NumberLike") { add_variant(mut variants, ("Number", "f64")) }
+        else if c.is(p, "BooleanLike") { add_variant(mut variants, ("Flag", "bool")) }
+        else { others.push(p) }
+    }
+    let style = spelling(texts)
+    if any_text || texts.len() > 0 && style is .None { add_variant(mut variants, ("Text", "str")); texts = [] }
+    for p in others {
+        let ty = blood_type(mut o, p, hint, depth + 1)
+        add_variant(mut variants, (variant_word(ty), ty))
+    }
+    // One kind of value needs no enum, and one that can be anything makes the others say little.
+    if texts.len() == 0 && variants.len() == 1 { return variants[0].1.clone() }
+    if texts.len() == 1 && variants.len() == 0 { return "str" }
+    if (variants.any { v => v.1 == "js.Value" }) && variants.len() > 2 { return "js.Value" }
+    let used = Set.new<str>()
+    let all: Vec<str> = []
+    for text in texts { let v = pascal(snake(text)); let _ = used.insert(v.clone()); all.push(v) }
+    for (word, ty) in variants {
+        let name = word.clone()
+        let k: u32 = 2
+        while !used.insert(name.clone()) { name = "$word$k"; k += 1 }
+        all.push("$name($ty)")
+    }
+    let body = std.text.join(all, ", ")
+    let trait_name = if texts.len() > 0 { style ?? "" } else { "" }
+    let key = "$trait_name $body"
+    if o.unions.lookup(key) is .Some(known) { return known }
+    let own = fresh(mut o, want)
+    let of = generics_in(o, body)
+    o.unions.insert(key, "$own$of")
+    let text = "\n${if variants.len() == 0 { "@derive(Eq, Show, Copy)\n" } else { "" }}pub enum $own$of { $body }\n"
+    if variants.len() > 0 { text.push("impl$of js.Untagged for $own$of {}\n") }
+    if !trait_name.is_empty() { text.push("impl$of js.$trait_name for $own$of {}\n") }
+    o.defs.push((own.clone(), text))
+    "$own$of"
+}
+priv fn add_variant(mut to: Vec<(str, str)>, move v: (str, str)) { if !(to.any { x => x.1 == v.1 }) { to.push(v) } }
+/// What to call a variant that holds a `ty`.
+priv fn variant_word(ty: str) -> str {
+    let plain = ty.split("<")[0].clone()
+    let word = match plain {
+        "js.Value" => "Other"
+        "js.Fn" => "Call"
+        "Vec" => "Many"
+        "js.Record" => "Named"
+        "js.Promise" => "Later"
+        "react.Element" => "Drawn"
+        _ => if plain.len() == 1 { "Item" } else { plain[last_dot(plain)..plain.len()].clone() }
+    }
+    if is_word(word) { word } else { "Many" }
+}
+
+// Names.
+
+/// How the variants of an enum spell these texts: empty when each is its variant's own name, a case
+/// trait of `js`, or `None` when no trait makes all of them.
+priv fn spelling(texts: Vec<str>) -> Option<str> {
+    for t in texts { if !is_type_name(pascal(snake(t))) { return .None } }
+    for style in ["", "Camel", "Lower", "Kebab", "Snake"] {
+        if (texts.all { t => spelled(style, pascal(snake(t))) == t }) { return .Some(style.clone()) }
+    }
+    .None
+}
+priv fn spelled(style: str, variant: str) -> str {
+    let words = snake(variant)
+    match style {
+        "" => variant.clone()
+        "Kebab" => words.replace("_", "-")
+        "Snake" => words
+        "Lower" => words.replace("_", "")
+        _ => camel(words)
+    }
+}
+/// `BottomLeft`, `bottomLeft`, `bottom-left` and `bottom left` as `bottom_left`.
+priv fn snake(name: str) -> str {
+    let out: str = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let upper = b >= 'A' && b <= 'Z'
+        if !is_letter(b) || upper { if !out.is_empty() && !out.ends_with("_") { out.push("_") } }
+        if is_letter(b) { out.push(name[i..i + 1].clone().ascii_lower_str()) }
+    }
+    out
+}
+priv fn camel(words: str) -> str {
+    let out: str = ""
+    for part in words.split("_") { out.push(if out.is_empty() { part.clone() } else { capital(part) }) }
+    out
+}
+priv fn pascal(words: str) -> str { std.text.join([capital(p) for p in words.split("_")], "") }
+priv fn capital(s: str) -> str { if s.is_empty() { "" } else { "${s[0..1].clone().ascii_upper_str()}${s[1..s.len()]}" } }
+priv fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' }
+priv fn is_word(s: str) -> bool {
+    if s.is_empty() || s.byte(0) >= '0' && s.byte(0) <= '9' { return false }
+    for i in 0..s.len() { if !(is_letter(s.byte(i)) || s.byte(i) == '_') { break false } } else { true }
+}
+priv fn is_type_name(s: str) -> bool { is_word(s) && s.byte(0) >= 'A' && s.byte(0) <= 'Z' }
+/// The field that `blood build` prints as the property `name`, and whether there is one.
+priv fn field_name(name: str) -> (str, bool) {
+    if name.starts_with("aria-") { let field = "aria_${name[5..name.len()]}"; return (field.clone(), is_word(field)) }
+    let field = if name.contains("-") { std.text.join([snake(p) for p in name.split("-")], "__") } else { snake(name) }
+    let back = if name.contains("-") { std.text.join([camel(p) for p in field.split("__")], "-") } else { camel(field) }
+    (field.clone(), is_word(field) && back == name)
+}
+priv const WORDS: str = " namespace priv pub fn struct enum const test requires ensures view mut move let if else match loop for recur continue while return break region self true false assert fail try provide scope fork all race quote race_ok with_timeout from layer bundle type errdefer defer trait impl service derive is as in needs fails ref open use "
+priv fn ident(name: str) -> str { if WORDS.contains(" $name ") { "r#$name" } else { name.clone() } }
+priv fn fresh(mut o: Out, want: str) -> str {
+    // These are Blood's own.
+    let base = if " Vec Option Map Set Result Self String ".contains(" $want ") { "${want}Of" } else { want.clone() }
+    let name = base.clone()
+    let k: u32 = 2
+    while !o.taken.insert(name.clone()) { name = "$base$k"; k += 1 }
+    name
+}
+priv fn last_dot(s: str) -> u64 { try { std.text.rfind(s, ".")? + 1 } catch { std.NotFound { .. } => 0 } }
+priv fn quoted(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "$$")}\"" }

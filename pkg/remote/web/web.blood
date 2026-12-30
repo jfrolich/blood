@@ -1,0 +1,31 @@
+/// The two ways a page reaches the other side.
+///
+/// ```blood
+/// pub fn work() -> js.Module { js.wasm("native.answer") }
+///
+/// provide { remote.web.Wasm(work()), calc.Words.Wasm } { .. }
+/// provide { remote.web.Server("/rpc"), shared.Notes.Remote } { .. }
+/// ```
+namespace remote.web
+
+/// A Wasm module in the page. It answers at once, so a component may call it while it renders.
+pub layer Wasm(module: js.Module): remote.Module {
+    fn call(request: str) -> str fails { remote.Error } {
+        try { module.call(request)? } catch { js.Error { message, .. } => fail remote.Error.Unreachable { detail: message } }
+    }
+}
+
+/// A server that answers a `POST` to `url`. Its requests are JSON, which a browser only lets another
+/// site send when the server says so. When the task that calls is stopped, its request is too.
+pub layer Server(url: str): remote.Carrier needs { std.tasks.Tasks } {
+    fn carry(request: str) -> str fails { remote.Error } {
+        try {
+            let r = js.send(url, js.Request { method: "POST", body: request.clone(), headers: js.Record.of([("content-type", "application/json")]) })?
+            if !r.ok() { fail remote.Error.Unreachable { detail: "the server answered ${r.status()}" } }
+            r.text()?
+        } catch {
+            js.Error { message, .. } => fail remote.Error.Unreachable { detail: message }
+            _ => ?
+        }
+    }
+}

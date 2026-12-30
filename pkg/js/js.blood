@@ -1,0 +1,173 @@
+/// Bindings to JavaScript, which `blood build --emit js` compiles.
+///
+/// A binding is a function whose whole body is one call to `import`, `construct`, `value` or
+/// `expr` with literal text:
+///
+/// ```blood
+/// pub fn clsx(names: Vec<str>) -> str { js.import("clsx", "clsx", pure: true) }
+/// pub fn Socket.send(s: Socket, text: str) { js.expr("#0.send(#1)") }
+/// ```
+///
+/// Its Blood signature is what callers are checked against, and nothing checks it against the
+/// JavaScript. Outside JavaScript output a binding has no code, so calling one traps.
+///
+/// The build takes a binding to act on something outside, such as a store, a clock or the
+/// network, and refuses a component that calls it while rendering. `pure: true` says that it
+/// only computes a value from its arguments.
+namespace js
+
+/// What a binding promises. Without `pure` it acts. With `wait` the JavaScript gives a promise,
+/// and the call waits for its value; such a binding says `needs { std.tasks.Tasks }`. With `yields`
+/// the function around the call is a generator, which yields what the JavaScript gives and gets the
+/// value back from whoever runs it: see `js.Generator`.
+@derive(Copy)
+pub struct Promises { pure: bool = false, wait: bool = false, yields: bool = false }
+
+/// The export `name` of the npm module `module`, called with the binding's own arguments.
+/// `"default"` is the default export, `"*"` the whole module, and `"Dialog.Root"` a member.
+pub fn import<R>(module: str, name: str, p: Promises = Promises {}) -> R requires false { import(module, name, p) }
+/// The same, for a class: `new name(..)`.
+pub fn construct<R>(module: str, name: str, p: Promises = Promises {}) -> R requires false { construct(module, name, p) }
+/// The export itself, not a call to it.
+pub fn value<R>(module: str, name: str) -> R requires false { value(module, name) }
+/// JavaScript source, where `#0`, `#1`, .. are the binding's own arguments. `#signal` is the
+/// `AbortSignal` of the task that calls it, or nothing where nobody can stop the task:
+/// `fetch(#0, { signal: #signal })`.
+pub fn expr<R>(code: str, p: Promises = Promises {}) -> R requires false { expr(code, p) }
+
+/// A Wasm module, ready to be called.
+@derive(Copy)
+pub struct Module { priv raw: u32 }
+/// The Wasm module that `blood build` makes from `entry`, a function exported as `blood_answer`
+/// (`remote.wasm` shows one). `--emit js` builds it too and writes it beside the module that loads it.
+/// Like the others, this is the whole body of a function.
+pub fn wasm(entry: str) -> Module requires false { wasm(entry) }
+/// Gives the module a request and returns its reply. A module that traps fails this call, and the
+/// next one starts it afresh.
+pub fn Module.call(m: Module, request: str) -> str fails { Error } { expr("#0.call(#1)", pure: true) }
+
+/// The default of a field or parameter that JavaScript should not see unless a caller sets it.
+/// Blood code can't read a field left this way: only a binding may take it.
+///
+/// ```blood
+/// pub struct SelectProps { options: Vec<Choice>, placeholder: str = js.unset() }
+/// ```
+pub fn unset<T>() -> T { expr("undefined", pure: true) }
+
+/// A value made once, when its module loads: a React context, a store, a client. It is the whole
+/// body of a function without parameters, which then stands for the value.
+///
+/// ```blood
+/// pub fn theme() -> react.Context<str> { js.once { => react.create_context("light") } }
+/// ```
+pub fn once<T: Copy>(make: () -> T) -> T requires false { make() }
+
+/// What JavaScript throws. A binding that declares `fails { js.Error }` lets its caller catch it.
+pub struct Error { name: str, message: str }
+
+// How names are spelled in JavaScript, where a library or a server expects its own. Without one an
+// enum's variant keeps its name, and a struct's field is in camel case. `impl js.Kebab for Side {}`
+// makes `.BottomLeft` `"bottom-left"`, and `impl js.Snake for User {}` keeps `created_at` as it is.
+pub trait Kebab {}
+/// `"bottom_left"`.
+pub trait Snake {}
+/// `"bottomLeft"`.
+pub trait Camel {}
+/// `"bottomleft"`.
+pub trait Lower {}
+/// An enum for a place that takes several kinds of value, such as `number | "auto" | string[]`. A
+/// variant with a value is that value alone, and one without is its name as text:
+///
+/// ```blood
+/// pub enum Size { Auto, Px(f64), Of(Vec<str>) }
+/// impl js.Untagged for Size {}
+/// ```
+///
+/// `match` tells the variants apart by their JavaScript type, so the build refuses one on an enum
+/// where two variants have the same: two numbers, or two structs. Making a value always works.
+pub trait Untagged {}
+
+// Functions.
+
+/// A JavaScript function, which can be stored and shared where a Blood closure can't.
+@derive(Copy)
+pub struct Fn<F> { priv raw: u32 }
+
+/// Calls a function for what it does.
+pub fn Fn.call(f: Fn<fn() -> ()>) { expr("#0()") }
+pub fn Fn.send<A>(f: Fn<fn(A) -> ()>, a: A) { expr("#0(#1)") }
+pub fn Fn.send2<A, B>(f: Fn<fn(A, B) -> ()>, a: A, b: B) { expr("#0(#1, #2)") }
+/// Calls a function for its answer. A component may, so that it can draw with one.
+pub fn Fn.get<R>(f: Fn<fn() -> R>) -> R { expr("#0()", pure: true) }
+pub fn Fn.ask<A, R>(f: Fn<fn(A) -> R>, a: A) -> R { expr("#0(#1)", pure: true) }
+pub fn Fn.ask2<A, B, R>(f: Fn<fn(A, B) -> R>, a: A, b: B) -> R { expr("#0(#1, #2)", pure: true) }
+
+/// A callback JavaScript may keep. It can only read variables that stay the same, because it
+/// runs after this call returns: the build refuses one that changes a captured variable.
+pub fn on<A>(f: |A| -> ()) -> Fn<fn(A) -> ()> { expr("#0") }
+pub fn on2<A, B>(f: |A, B| -> ()) -> Fn<fn(A, B) -> ()> { expr("#0") }
+/// A callback without an argument.
+pub fn on_done(f: () -> ()) -> Fn<fn() -> ()> { expr("#0") }
+/// A callback that answers.
+pub fn answer<A, R>(f: |A| -> R) -> Fn<fn(A) -> R> { expr("#0") }
+pub fn answer2<A, B, R>(f: |A, B| -> R) -> Fn<fn(A, B) -> R> { expr("#0") }
+/// A callback that answers without an argument.
+pub fn getter<R>(f: () -> R) -> Fn<fn() -> R> { expr("#0") }
+
+// Waiting. Code waits by calling a function that waits: a binding with `wait: true`, or anything
+// that needs `std.tasks.Tasks` and calls one. `all`, `race` and `with_timeout` work as they do in
+// native Blood. The build prints `async` and `await` where they belong.
+
+/// A value JavaScript will have later.
+@derive(Copy)
+pub struct Promise<T> { priv raw: u32 }
+/// Waits for the value.
+pub fn Promise.wait<T>(p: Promise<T>) -> T needs { std.tasks.Tasks } { expr("#0", wait: true) }
+/// The same for a promise that may be refused.
+pub fn Promise.try_wait<T>(p: Promise<T>) -> T needs { std.tasks.Tasks } fails { Error } { expr("#0", wait: true) }
+/// Starts `f` and goes on without waiting for it.
+pub fn start<T>(f: () -> T) -> Promise<T> { expr("#0()") }
+/// A callback that waits before it answers, for a library that takes a promise.
+pub fn answer_later<A, R>(f: |A| -> R) -> Fn<fn(A) -> Promise<R>> { expr("#0") }
+/// The same without an argument.
+pub fn getter_later<R>(f: () -> R) -> Fn<fn() -> Promise<R>> { expr("#0") }
+/// The same for a callback that may fail, which refuses the promise:
+/// `js.try_getter_later { => try load(id) }`.
+pub fn try_answer_later<A, R>(f: |A| -> Result<R, Error>) -> Fn<fn(A) -> Promise<R>> { expr("$$.refusing(#0)", pure: true) }
+pub fn try_getter_later<R>(f: () -> Result<R, Error>) -> Fn<fn() -> Promise<R>> { expr("$$.refusing(#0)", pure: true) }
+
+// Values.
+
+/// Any JavaScript value.
+@derive(Copy)
+pub struct Value { priv raw: u32 }
+/// Hands a value to JavaScript that takes several kinds, such as a number or text.
+pub fn Value.of<T>(x: T) -> Value { expr("#0") }
+/// `null`, which a library may tell from a value left out.
+pub fn null() -> Value { expr("null", pure: true) }
+
+/// A value as JSON text, and back. Nothing checks that the text has the shape of a `T`: a missing
+/// field shows up where the code uses it.
+pub fn to_json<T>(x: T) -> str { expr("JSON.stringify(#0)", pure: true) }
+pub fn from_json<T>(s: str) -> T fails { Error } { expr("JSON.parse(#0)", pure: true) }
+
+/// Text that never changes, for a struct that is shared: Blood can edit a `str` in place, so a
+/// struct with one can't be `Copy`.
+@derive(Copy)
+pub struct Text { priv raw: u32 }
+pub fn Text.of(s: str) -> Text { expr("#0") }
+pub fn Text.to_str(t: Text) -> str { expr("#0") }
+
+/// An object used as a dictionary, whose keys are text that Blood doesn't know in advance.
+pub struct Record<T> { priv raw: u32 }
+pub fn Record.of<T>(move pairs: Vec<(str, T)>) -> Record<T> { expr("Object.fromEntries(#0)", pure: true) }
+pub fn Record.pairs<T>(r: Record<T>) -> Vec<(str, T)> { expr("Object.entries(#0)", pure: true) }
+
+/// Bytes as JavaScript keeps them, a `Uint8Array`: a file, an image or a message. A `Vec<u8>` is an
+/// ordinary array there, so a library that wants bytes takes one of these.
+@derive(Copy)
+pub struct Bytes { priv raw: u32 }
+/// A copy of the bytes.
+pub fn Bytes.of(bytes: [u8]) -> Bytes { expr("Uint8Array.from(#0)", pure: true) }
+pub fn Bytes.to_vec(b: Bytes) -> Vec<u8> { expr("Array.from(#0)", pure: true) }
+pub fn Bytes.len(b: Bytes) -> u64 { expr("#0.length", pure: true) }

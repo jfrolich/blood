@@ -1,0 +1,112 @@
+/// React for `blood build --emit js`.
+///
+/// ```blood
+/// pub struct CounterProps { start: u32 }
+///
+/// pub fn counter(p: CounterProps) -> react.Element needs { react.Render } {
+///     let (count, set_count) = react.use_state(p.start)
+///     react.html { u => u.button("$$count", on_click: react.on { _ => set_count.to(count + 1) }) }
+/// }
+/// ```
+///
+/// A function that takes one props struct, or nothing, and returns an `Element` compiles to a
+/// component. `if`, `for` and `match` work inside a block of children. A function named `use_..` that
+/// needs `react.Render` is a hook, and one that takes a `react.Ui` draws a part of a component.
+namespace react
+
+/// Held while a component renders. Every hook needs it, so only a component or another hook can
+/// call one, and the build refuses a hook call in a condition, a loop or a callback.
+pub service Hooks {}
+/// What a component or a hook needs: its hooks, and tasks, so that its event handlers and effects
+/// can wait with `all`, `race` or a fetch.
+pub bundle Render = { Hooks, std.tasks.Tasks }
+
+/// Only on a server.
+pub service OnServer {}
+/// What a server component needs, for a framework that has them, such as Next.js. It runs once and
+/// may wait for its data, and it has no hooks. It can show a component that needs `react.Render`,
+/// from another namespace, but not the other way around.
+///
+/// ```blood
+/// pub fn default(p: PageProps) -> react.Element needs { react.Server } { .. }
+/// ```
+pub bundle Server = { OnServer, Hooks, std.tasks.Tasks }
+
+/// Lets the start of a program name its first component: `provide { react.Mount }`.
+/// It has no hooks to give: the build refuses a hook call outside a component or a hook.
+pub layer NoHooks: Hooks {}
+pub bundle Mount = { NoHooks, std.tasks.Tasks.Deterministic }
+
+/// What a component returns.
+@derive(Copy)
+pub struct Element { priv raw: u32 }
+
+/// Collects the children of an element.
+pub struct Ui { priv raw: u32 }
+
+// The bodies of bindings. See `pkg/js` for how a binding works.
+
+/// An HTML element: a props struct gives its attributes, a block or text its children. An
+/// attribute left at its declared default is not written.
+pub fn tag(name: str) requires false { tag(name) }
+/// A component of the npm module `module`, whose props and children work like a tag's.
+pub fn component(module: str, name: str) requires false { component(module, name) }
+/// A component or the name of a tag given as an argument, then its props, key or children.
+pub fn element() requires false { element() }
+/// One child, as it is.
+pub fn child() requires false { child() }
+/// The children of a block, as one element.
+pub fn fragment() -> Element requires false { fragment() }
+/// The React hook `name`, given a callback and the list of what that callback reads.
+pub fn effect<R>(name: str) -> R requires false { effect(name) }
+
+/// An element made of the children `children` writes.
+pub fn html(children: (mut Ui) -> ()) -> Element { fragment() }
+
+/// Shows a component. In a loop it needs a `key`, a text that names the item it is for.
+pub fn Ui.show<P>(mut u: Ui, view: (P) -> Element, props: P, key: str = "") { element() }
+/// Shows a component without props.
+pub fn Ui.mount(mut u: Ui, view: () -> Element, key: str = "") { element() }
+/// Shows a component held in a value.
+pub fn Ui.draw<P>(mut u: Ui, view: Component<P>, props: P, key: str = "") { element() }
+/// Shows an element made elsewhere, such as one passed as a prop.
+pub fn Ui.add(mut u: Ui, e: Element) { child() }
+pub fn Ui.text(mut u: Ui, s: str) { child() }
+
+/// A component as a value, for a prop that takes one.
+@derive(Copy)
+pub struct Component<P> { priv raw: u32 }
+pub fn view<P>(c: (P) -> Element) -> Component<P> { js.expr("#0") }
+/// The same component, drawn again only when its props change. Make it with `js.once`.
+pub fn memo<P>(c: (P) -> Element) -> Component<P> { js.import("react", "memo", pure: true) }
+/// A component loaded when it is first shown, inside a `u.suspense`. `load` is a binding such as
+/// `js.expr("() => import('./settings.jsx')")`, and the module's component is named `default`.
+pub fn lazy<P>(load: js.Value) -> Component<P> { js.import("react", "lazy", pure: true) }
+
+// Components of React itself.
+
+/// Several children as one, which a loop can give a key.
+pub struct Key { key: str = js.unset() }
+pub fn Ui.group(mut u: Ui, p: Key = Key {}, children: (mut Ui) -> ()) { component("react", "Fragment") }
+/// Shows `fallback` while something inside is loading.
+pub struct Fallback { fallback: Element, key: str = js.unset() }
+pub fn Ui.suspense(mut u: Ui, p: Fallback, children: (mut Ui) -> ()) { component("react", "Suspense") }
+/// Checks what is inside for mistakes while developing, by rendering it twice.
+pub fn Ui.strict(mut u: Ui, children: (mut Ui) -> ()) { component("react", "StrictMode") }
+/// An element shown in another place of the page, such as a dialog in the body.
+pub fn portal(e: Element, at: js.Node) -> Element { js.import("react-dom", "createPortal", pure: true) }
+
+/// Gives everything inside the value of a context.
+pub struct Given<T> { value: T }
+pub fn Ui.provide<T>(mut u: Ui, c: Context<T>, p: Given<T>, children: (mut Ui) -> ()) { element() }
+
+/// Where React draws, made by `create_root`.
+@derive(Copy)
+pub struct Root { priv raw: u32 }
+pub fn create_root(at: js.Node) -> Root { js.import("react-dom/client", "createRoot") }
+pub fn Root.render(r: Root, e: Element) { js.expr("#0.render(#1)") }
+pub fn Root.unmount(r: Root) { js.expr("#0.unmount()") }
+/// Takes over a page the server drew with the same element.
+pub fn hydrate_root(at: js.Node, e: Element) -> Root { js.import("react-dom/client", "hydrateRoot") }
+/// The HTML of an element, for a server.
+pub fn render_to_string(e: Element) -> str { js.import("react-dom/server", "renderToString", pure: true) }

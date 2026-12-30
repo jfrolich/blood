@@ -1,0 +1,7 @@
+/// `storage.web`: keeps the texts of `storage` in the browser.
+Package {
+    name: "storage.web"
+    src: "."
+    caps: []
+    deps: [Dep { name: "storage" }, Dep { name: "js" }]
+}
