@@ -1,0 +1,425 @@
+/// Compiles Blood source to JavaScript text through `build`, the way `blood build --emit js` does.
+/// `examples/react-todos` runs the same output in a browser.
+namespace blood.js
+
+/// The first module of `src`, or why there is none.
+priv fn made(src: str, root: str) -> str fails { blood.Rejected, blood.Unsupported } {
+    let out = files(src, root)?
+    if out.refused.len() > 0 { out.refused[0].text.clone() } else { out.files[0].text.clone() }
+}
+/// Everything the build writes. Each definition of the snippet may use the ones before it.
+priv fn files(src: str, root: str) -> Output fails { blood.Rejected, blood.Unsupported } {
+    let members: Vec<Member> = []
+    for i in 0..blood.parse(src)?.items.len() {
+        let s = blood.lint.snippet_subject(src, i.to_u32())?
+        let .Some(sig) = s.sig else { continue }
+        let ns = s.def_name[0..std.text.rfind(s.def_name, ".") ?? 0].clone()
+        let locals: Vec<str> = if s.presentation is .Some(p) { p.locals.clone() } else { [] }
+        let graphs: Vec<blood.cfg.Cfg> = if s.checked is .Some(c) { c.ops.clone() } else { [] }
+        let ops = graphs.len()
+        if s.checked is .Some(c) { graphs.push(c.cfg.clone()) }
+        let m = Member { name: s.def_name.clone(), ns, path: "snippet.blood", line: 1, public: s.visibility is .Public, sig: sig.clone(), graphs, ops, own: own_row(s.env, s.def_name), env: s.env.clone(), locals, cleanups: cleanups_of(s.def.exprs) }
+        // An impl gets the name the loader gives it.
+        if sig.node is .Impl { target, self_ty, .. } && sig.types.nodes[blood.Ordinal.index(self_ty)] is .Named { slot, .. } {
+            let of = (row_label(m, m.row(slot)) ?? "").to_owned()
+            let as = (row_label(m, m.row(target)) ?? "").to_owned().replace(".", "_")
+            m.name = "${m.ns}.${as}_for_${of[last_dot(of)..of.len()]}"
+        }
+        members.push(m)
+    }
+    build([root.clone()], []) { names => [for m in members { if m.name == n { break Option.Some(m.clone()) } } else { .None } for n in names] }
+}
+
+/// Enough of `pkg/react` to write a component.
+priv const REACT: str = """
+namespace react;
+pub service Hooks {}
+pub struct Element { raw: u32 }
+pub struct Ui { raw: u32 }
+pub struct Props { id: u32, title: str }
+pub fn tag(name: str) requires false { tag(name) }
+pub fn fragment() -> Element requires false { fragment() }
+pub fn effect<R>(name: str) -> R requires false { effect(name) }
+pub fn use_effect(f: () -> ()) needs { Hooks } { effect("useEffect") }
+pub fn log(n: u32) {}
+pub fn use_count(n: u32) -> u32 needs { Hooks } { n }
+pub fn html(children: (mut Ui) -> ()) -> Element { fragment() }
+pub fn p(mut u: Ui, s: str) { tag("p") }
+pub fn div(mut u: Ui, children: (mut Ui) -> ()) { tag("div") }
+pub fn button(mut u: Ui, on_click: () -> ()) { tag("button") }
+pub struct Attrs { key: str = "", id: u32 = 0 }
+pub fn li(mut u: Ui, a: Attrs, children: (mut Ui) -> ()) { tag("li") }
+pub fn next(n: u32) -> u32 { n + 1 }
+pub struct Item { id: u32, title: str }
+pub fn view(mut u: Ui, p: Item) { tag("view") }
+pub fn use_item(p: Item) -> u32 needs { Hooks } { p.id }
+pub fn use_state() -> (Item, u32) needs { Hooks } { (Item { id: 1, title: "x" }, 0) }
+pub fn use_one() -> Item needs { Hooks } { Item { id: 1, title: "x" } }
+pub struct Box { item: Item }
+pub fn copy_of(i: Item) -> Item { Item { id: i.id, title: i.title.clone() } }
+pub fn renamed(move i: Item) -> Item { i.id = 2; i }
+
+"""
+priv fn component(body: str) -> str fails { blood.Rejected, blood.Unsupported } {
+    made("${REACT}pub fn card(props: Props) -> Element needs { Hooks } { $body }", "react.card")?
+}
+
+test "js: integers trap at their own width and stay unsigned after bit operations" {
+    let js = made("namespace demo; pub fn f(a: u32, b: u32) -> u32 { (a * b) ^ b }", "demo.f")?
+    assert js.contains("export function f(a, b)")
+    assert js.contains("($$.u32(a * b) ^ b) >>> 0")
+    assert made("namespace demo; pub fn f(a: u64) -> u64 { a + 1 }", "demo.f")?.contains("$$.add(a, 1)")
+}
+
+test "js: a copied struct is made again, an owned one changes in place" {
+    let copied = made("namespace demo; @derive(Copy) pub struct P { x: u32, y: u32 } pub fn f(p: P) -> P { let q = p; q.x = 1; q }", "demo.f")?
+    assert copied.contains("{ ...q, x: 1 }")
+    let owned = made("namespace demo; pub struct P { x: u32, y: u32 } pub fn f(mut p: P) { p.x = 1 }", "demo.f")?
+    assert owned.contains("p.x = 1;")
+}
+
+test "js: a component is a capitalized function whose blocks are JSX children" {
+    let js = component("html { u => div(mut u) { u => { p(mut u, props.title); if props.id > 3 { p(mut u, \"many\") } } } }")?
+    assert js.contains("export function Card(props)")
+    assert js.contains("<p>{props.title}</p>")
+    assert js.contains("{props.id > 3 && <p>many</p>}")
+}
+
+test "js: a long `match` in a component takes work once for each arm" {
+    let arms: str = ""
+    for i in 0..30 { arms.push("$i => p(mut u, \"arm $i\")\n") }
+    // What the last arm computes first keeps every arm around it a statement.
+    let js = component("html { u => match props.id { ${arms}_ => { let n = next(props.id); p(mut u, \"n\"); log(n); log(n) } } }")?
+    assert js.contains("arm 0") && js.contains("arm 29")
+}
+
+test "js: hooks run in the same order on every render, or the build refuses" {
+    let top = component("let n = use_count(1); html { u => if n > 0 { p(mut u, \"x\") } }")?
+    assert top.contains("const n = useCount(1);")
+    assert component("if props.id > 3 { let _ = use_count(1); }; html { u => p(mut u, \"x\") }")?.contains("only on some renders")
+    assert component("if props.id > 3 { return html { u => p(mut u, \"early\") } }; let _ = use_count(1); html { u => p(mut u, \"x\") }")?.contains("only on some renders")
+    assert component("for _ in 0..props.id { let _ = use_count(1); }; html { u => p(mut u, \"x\") }")?.contains("in a loop")
+    assert component("html { u => { let _ = use_count(1); p(mut u, \"x\") } }")?.contains("inside a block or callback")
+}
+
+test "js: an effect depends on the props and variables it reads, not on the props object" {
+    let js = component("let n = use_count(1); use_effect { => { log(props.id); log(n); log(props.id) } }; html { u => p(mut u, props.title) }")?
+    assert js.contains("}, [props.id, n]);") || js.contains("}, [n, props.id]);")
+}
+
+test "js: a callback JavaScript keeps can't change or watch a local variable" {
+    let changes = component("let n: u32 = 0; html { u => button(mut u) { => n += 1 } }")?
+    assert changes.contains("callback that changes `n`")
+    let watches = component("let n: u32 = 0; n += props.id; html { u => button(mut u) { => { let _ = n; } } }")?
+    assert watches.contains("callback that reads `n`, which changes")
+}
+
+/// Enough of `pkg/js` to wait and to catch, with a service that does both.
+priv const WAITS: str = """
+namespace std.tasks;
+pub service Tasks { fn now() -> u64 }
+namespace js;
+pub struct Error { name: str, message: str }
+pub struct Promises { pure: bool = false, wait: bool = false }
+pub fn expr<R>(code: str, p: Promises = Promises {}) -> R requires false { expr(code, p) }
+pub fn load(id: u32) -> str needs { std.tasks.Tasks } fails { Error } { expr("load(#0, #signal)", wait: true) }
+pub service Api { fn name(id: u32) -> str fails { Error } }
+pub layer Net(base: str): Api needs { std.tasks.Tasks } { fn name(id: u32) -> str fails { Error } { load(id)? } }
+
+"""
+
+test "js: a function waits when something it calls does, and a failure of JavaScript can be caught" {
+    let js = made("${WAITS}pub fn f(id: u32) -> str needs { std.tasks.Tasks } { try { load(id)? } catch { Error { name, .. } => name } }", "js.f")?
+    assert js.contains("export async function f(id)")
+    assert js.contains("return await load(id")
+    assert js.contains("$$.foreign(error)")
+}
+
+test "js: a service is an argument, and a layer gives the object for it" {
+    let js = made("${WAITS}pub fn f(id: u32) -> str needs { Api } fails { Error } { Api.name(id)? }", "js.f")?
+    assert js.contains("function f(id, api)")
+    let layer = made("${WAITS}pub fn f() -> str needs { std.tasks.Tasks } fails { Error } { provide { Api = Net(\"x\") } { Api.name(1)? } }", "js.f")?
+    assert layer.contains("netLayer(\"x\").name(1")
+}
+
+test "js: JavaScript written inside other code is refused, not left to fail when it runs" {
+    let inside = made("${WAITS}pub service Clock { fn hour() -> u32 } pub layer Real: Clock { fn hour() -> u32 { expr(\"new Date().getHours()\") } } pub fn f() -> u32 { provide { Clock = Real } { Clock.hour() } }", "js.f")?
+    assert inside.contains("calls `js.expr` as a part of other code")
+}
+
+test "js: a failure a `catch` names can be used after it" {
+    let js = made("namespace demo; pub struct Bad { n: u32 } pub fn g(n: u32) -> u32 fails { Bad } { if n > 3 { fail Bad { n } }; n } pub fn f(a: u32) -> u32 { let x = try { g(a)? + g(a + 1)? } catch { Bad { n } => n }; x * 2 }", "demo.f")?
+    // `error` only has a meaning inside its `catch`.
+    let after = js[std.text.rfind(js, "catch (error)") ?? 0..js.len()]
+    assert after.contains("error.value")
+}
+
+/// A failure, and somewhere to write.
+priv const FAILS: str = """
+namespace demo;
+pub struct Log { n: u32 }
+pub struct Bad { n: u32 }
+pub fn note(mut log: Log, n: u32) { log.n = n }
+pub fn may(n: u32) -> u32 fails { Bad } { if n > 3 { fail Bad { n } }; n }
+@inline pub fn told(mut log: Log, f: () -> () fails E) fails E { defer note(mut log, 7); f()? }
+
+"""
+
+test "js: what stops a program stops it at the same place, used or not" {
+    assert made("namespace demo; pub fn f(a: u32, b: u32) -> u32 { let _ = a * b; 1 }", "demo.f")?.contains("$$.u32(a * b);")
+    // The sum comes before what someone sees, though only the last line reads it.
+    let early = made("${FAILS}pub fn f(mut log: Log, a: u32) -> u32 { let sum = a + 1; note(mut log, a); sum }", "demo.f")?
+    let f = early[std.text.find(early, "function f(") ?? 0..early.len()]
+    assert (std.text.find(f, "$$.u32(a + 1)") ?? 9999) < (std.text.find(f, "note(") ?? 0)
+    // A counter below the end of a range never overflows.
+    assert made("${FAILS}pub fn f(mut log: Log, n: u32) { for i in 0..n { note(mut log, i) } }", "demo.f")?.contains("i < n; i++)")
+}
+
+test "js: a failure of a block reaches the `defer` of the function it was given to, then the `catch`" {
+    let js = made("${FAILS}pub fn f(mut log: Log, a: u32) { try { told(mut log) { let _ = may(a)?; } } catch { Bad { n } => note(mut log, n) } }", "demo.f")?
+    assert js.contains("$$.failed(error, \"demo.Bad\")")
+    let told = js[std.text.find(js, "function told") ?? 0..js.len()]
+    assert std.text.count(told[0..std.text.find(told, "\n}") ?? told.len()], ", 7)") == 2
+}
+
+test "js: an effect that is stopped while it waits cleans up, innermost first, and nothing stops that" {
+    let js = made("""
+${WAITS}${REACT}pub fn rest(id: u32) needs { std.tasks.Tasks } { try { let _ = js.load(id)? } catch { js.Error { .. } => () } }
+pub fn work(id: u32) needs { std.tasks.Tasks } { defer log(1); { defer rest(2); rest(3) }; rest(4) }
+pub fn card(props: Props) -> Element needs { Hooks, std.tasks.Tasks } { use_effect { => work(props.id) }; html { u => p(mut u, props.title) } }
+""", "react.card")?
+    let work = js[std.text.find(js, "async function work(") ?? 0..js.len()]
+    let first = work[std.text.find(work, "rest(3, signal)") ?? 0..std.text.find(work, "rest(4, signal)") ?? 0]
+    let stop = first[std.text.find(first, "$$.leaving(error)") ?? 0..std.text.find(first, "throw error") ?? 0]
+    // The stopped wait runs both; a cleanup gets no signal, so its own wait goes on.
+    assert (std.text.find(stop, "await rest(2);") ?? 9999) < (std.text.find(stop, "log(1)") ?? 0)
+    // Past the inner block only the outer one is left.
+    let second = work[std.text.find(work, "rest(4, signal)") ?? 0..std.text.find(work, "\n}") ?? 0]
+    assert second.contains("$$.leaving(error)") && !second.contains("rest(2") && std.text.count(second, "log(1)") == 2
+}
+
+test "js: a block that waits stops with the task that runs it, not the one it is written in" {
+    let js = made("""
+${WAITS}${REACT}pub fn rest(id: u32) needs { std.tasks.Tasks } { try { let _ = js.load(id)? } catch { js.Error { .. } => () } }
+pub fn later(n: u32, f: (u32) -> ()) needs { std.tasks.Tasks } { rest(n); f(n) }
+pub fn card(props: Props) -> Element needs { Hooks, std.tasks.Tasks } { use_effect { => later(1) { n => { rest(n); rest(props.id) } } }; html { u => p(mut u, props.title) } }
+""", "react.card")?
+    let later = js[std.text.find(js, "async function later(n, f, signal)") ?? 0..js.len()]
+    assert later.contains("f(n, signal)")
+    let block = js[std.text.find(js, "later(1, async (n, signal") ?? js.len()..js.len()]
+    let name = block[std.text.find(block, "signal") ?? 0..std.text.find(block, ")") ?? 0]
+    assert name.len() > 0 && block.contains("rest(n, $name)") && block.contains("rest(props.id, $name)")
+}
+
+test "js: a failure of a block passes through a function that stays a call as the error it is" {
+    let js = made("""
+namespace std;
+pub enum Option<T> { None, Some { value: T } }
+${FAILS}pub fn kept(mut log: Log, f: |u32| -> () fails E) fails E { defer note(mut log, 7); f(1)?; note(mut log, 2) }
+pub fn f(mut log: Log, a: std.Option<u32>) -> u32 { try { kept(mut log) { x => { let _ = may((a ?? 1) + x)?; } }?; 1 } catch { Bad { n } => n } }
+""", "demo.f")?
+    // Nothing is caught only to be thrown again, and no variable carries the error.
+    let f = js[std.text.find(js, "function f(") ?? 0..js.len()]
+    assert f.contains("$$.failed(error, \"demo.Bad\")") && f.contains("error.value.n;")
+    assert std.text.count(f[0..std.text.find(f, "\n}") ?? f.len()], "catch") == 1
+}
+
+/// Enough of `pkg/js` to give items and to loop over them.
+priv const ITEMS_OF: str = """
+namespace js;
+pub struct Error { name: str, message: str }
+pub struct Promises { pure: bool = false, wait: bool = false, yields: bool = false }
+pub fn expr<R>(code: str, p: Promises = Promises {}) -> R requires false { expr(code, p) }
+pub struct Iterable<T> { raw: u32 }
+pub struct Yield<T> { raw: u32 }
+pub fn Yield.give<T>(out: Yield<T>, move x: T) { expr("#1", yields: true) }
+pub fn generator<T>(f: (Yield<T>) -> ()) -> Iterable<T> { expr("$$$$.generator(#0)", pure: true) }
+pub fn log(n: u32) { expr("console.log(#0)") }
+
+"""
+
+test "js: a block that gives items is a generator, and one that is left runs its `defer`" {
+    let js = made("${ITEMS_OF}pub fn walk(n: u32, out: Yield<u32>) { defer log(n); out.give(n); if n > 0 { walk(n - 1, out) } } pub fn f(n: u32) -> Iterable<u32> { generator { out => { out.give(9); walk(n, out) } } }", "js.f")?
+    let walk = js[std.text.find(js, "function* walk(") ?? 0..js.len()]
+    assert walk.contains("yield n;") && walk.contains("yield* walk(") && walk.contains("$$.leaving(error)")
+    assert js.contains("$$.generator(function* (")
+    // Without a cleanup it is a plain loop.
+    assert made("${ITEMS_OF}pub fn f(n: u32, out: Yield<u32>) { for i in 0..n { out.give(i) } }", "js.f")?.contains("yield i;")
+}
+
+test "js: what can't yield is refused, with the calls that lead there" {
+    let asks: str = "pub fn ask() -> u32 { expr(\"1\", yields: true) }"
+    assert made("${ITEMS_OF}$asks $REACT pub fn card(props: Props) -> Element needs { Hooks } { let n = js.ask(); html { u => if n > 0 { p(mut u, \"x\") } } }", "react.card")?.contains("calls `js.ask` while rendering, and that yields")
+    let kept = made("${ITEMS_OF}$asks pub fn later(f: () -> ()) { expr(\"setTimeout(#0)\") } pub fn f() { later { => { let _ = ask(); } } }", "js.f")?
+    assert kept.contains("calls `js.ask` and that yields")
+}
+
+test "js: a `std` function the runtime has itself takes a block that pauses" {
+    let js = made("${ITEMS_OF}namespace std; pub struct Map<K, V> { keys: buf<K>, values: buf<V> } pub fn Map.retain<K, V>(mut m: Map<K, V>, keep: |K, V| -> bool) {} namespace js; pub fn f(mut m: std.Map<u32, u32>, out: Yield<u32>) { std.Map.retain(mut m) { k, v => { out.give(k); v > 1 } } }", "js.f")?
+    assert js.contains("function* f(") && js.contains("yield* $$.retainWith($$.run, m, function* (")
+}
+
+test "js: a method of an impl may leave a loop from its middle" {
+    let out = files("""
+namespace demo;
+pub trait Seek { fn seek(s: Self, n: u32) -> u32 }
+pub struct Row { step: u32, end: u32 }
+impl Seek for Row { fn seek(s: Self, n: u32) -> u32 { let i = 0; loop { i += s.step; if i == n { i = s.end; break () }; i += 2 }; i + 1 } }
+""", "demo.demo_Seek_for_Row")?
+    assert out.refused.len() == 0
+    assert out.files[0].text.contains("break;")
+}
+
+test "js: a borrowed struct is lent on itself, and only copied when it is moved out and replaced" {
+    let js = made("""
+namespace demo;
+pub struct Row { n: u32 }
+pub fn any<T>(mut x: T) {}
+pub fn taken(move r: Row) -> Row { r }
+pub fn f(mut r: Row) -> Row { any(mut r); let old = taken(move r); r = Row { n: 0 }; old }
+""", "demo.f")?
+    assert js.contains("any($$.lent(r))") && js.contains("taken($$.detach(r))")
+}
+
+test "js: a failure that becomes a value is still caught" {
+    let js = made("${FAILS}pub fn f(a: u32) -> u32 { try { may(a)? } catch { Bad { .. } => 0 } }", "demo.f")?
+    assert js.contains("catch (error)") && js.contains("return 0;")
+}
+
+test "js: the error numbers of the runtime are the Linux ones of `std`, in its order" {
+    let from = (std.text.find(RUNTIME, "const ERRNOS = { ") ?? 0) + "const ERRNOS = { ".len()
+    let rows: Vec<str> = []
+    provide { std.sys.SystemFs } {
+        for line in std.text.lines(std.sys.Fs.read_text("std/os/errno_gen.blood")?) {
+            let parts = std.text.split(line, "\"")
+            if !parts[0].contains("ErrnoSpec { name: ") { continue }
+            rows.push("${parts[1]}: ${std.text.split(std.text.replace(parts[2], ", linux: ", ""), ",")[0]}")
+        }
+    }
+    assert RUNTIME[from..std.text.find_from(RUNTIME, " }", from) ?? from] == std.text.join(rows, ", ")
+}
+
+test "js: an element in a loop needs a key" {
+    assert component("html { u => for _ in 0..props.id { p(mut u, \"x\") } }")?.contains("without a `key`")
+}
+
+test "js: a value changes before React gets it, not after" {
+    let item: str = "let i = Item { id: 1, title: \"x\" };"
+    let before = component("$item i.id = props.id; let _ = use_item(i); html { u => view(mut u, i) }")?
+    assert before.contains("export function Card(props)")
+    let shown = component("$item let first = html { u => view(mut u, i) }; i.id = 2; first")?
+    assert shown.contains("may change `i`, which React already has")
+    let hooked = component("$item let _ = use_item(i); i.id = 2; html { u => view(mut u, i) }")?
+    assert hooked.contains("may change `i`, which React already has")
+    // Each turn sees what the one before it showed, unless the turn makes its own.
+    assert component("$item html { u => for n in 0..props.id { i.id = n; view(mut u, i) } }")?.contains("may change `i`")
+    assert component("html { u => for n in 0..props.id { let i = Item { id: 1, title: props.title.clone() }; i.id = n; li(mut u, Attrs { key: props.title.clone() }) { u => view(mut u, i) } } }")?.contains("export function Card(props)")
+    // The new name holds the same object.
+    assert component("$item let first = html { u => view(mut u, i) }; let j = i; j.id = 2; first")?.contains("may change `j`")
+}
+
+test "js: what a hook gave can be read and copied, not changed, wherever it goes" {
+    let state: str = "let (i, n) = use_state();"
+    let read = component("$state let j = copy_of(i); j.id = n; html { u => { view(mut u, i); view(mut u, j) } }")?
+    assert read.contains("export function Card(props)")
+    assert component("$state i.id = 2; html { u => p(mut u, \"x\") }")?.contains("may change `i`")
+    assert component("$state let j = i; j.id = 2; html { u => p(mut u, \"x\") }")?.contains("may change `j`")
+    assert component("$state let b = Box { item: i }; b.item.id = 2; html { u => p(mut u, \"x\") }")?.contains("may change `b`")
+    assert component("$state let t = (i, n); t.0.id = 2; html { u => p(mut u, \"x\") }")?.contains("may change `t`")
+    assert component("$state let j = renamed(i); html { u => view(mut u, j) }")?.contains("may change `i`")
+    assert component("let j = renamed(use_one()); html { u => view(mut u, j) }")?.contains("may change the result of a hook")
+}
+
+test "js: a key stays beside props that get a variable of their own" {
+    // A loop that can stop early runs in front of the element, after the props, so those move to a
+    // variable, which JSX spreads.
+    let js = component("html { u => for i in 0..props.id { li(mut u, Attrs { key: props.title.clone(), id: next(i) }) { u => for k in 0..i { if k == 3 { break }; li(mut u, Attrs { key: props.title.clone() }) { u => p(mut u, \"x\") } } } } }")?
+    assert js.contains("<li key={props.title} {...")
+    assert !js.contains("key: ")
+}
+
+test "js: a clone is shared, and changing it copies only the part that changes" {
+    let js = made("namespace demo; pub struct Row { n: u32 } pub struct Two { a: Row, b: Row } pub fn f(t: Two) -> Two { let next = t.clone(); next.a.n = 5; next }", "demo.f")?
+    // `own` gives back the row itself when nothing else holds it, and otherwise puts a copy in its place.
+    assert js.contains("$$.own(next, \"a\").n = 5;")
+}
+
+test "js: a value with no tag is its payload, and `match` asks for its type" {
+    let types: str = "namespace js; pub trait Untagged {} namespace demo; pub enum Size { Auto, Px(f64), Named(str) } impl js.Untagged for Size {}"
+    let js = made("$types pub fn f(s: Size) -> f64 { match s { .Px(x) => x, .Auto => 1.0, .Named(_) => 2.0 } }", "demo.f")?
+    assert js.contains("typeof s === \"number\"")
+    assert made("$types pub fn f() -> Size { .Px(3.5) }", "demo.f")?.contains("return 3.5;")
+    // Nothing tells one number from another.
+    assert made("namespace js; pub trait Untagged {} namespace demo; pub enum Two { A(u32), B(u8) } impl js.Untagged for Two {} pub fn f(t: Two) -> bool { match t { .A(_) => true, .B(_) => false } }", "demo.f")?.contains("both a number in JavaScript")
+}
+
+test "js: every module comes with its TypeScript types" {
+    let out = files("namespace demo; pub enum Side { Left, Right } pub struct P { side: Side, wide_as: f64 } pub fn f(p: P) -> bool { p.wide_as > 1.0 }", "demo.f")?
+    let types = for f in out.files { if f.path == "demo.d.ts" { break f.text.clone() } } else { "" }
+    assert types.contains("export function f(p: P): boolean;")
+    assert types.contains("\"Left\" | \"Right\"")
+    assert types.contains("wideAs: number;")
+}
+
+/// The functions and constants the files under `dir` declare, by full name.
+priv fn declared_in(dir: str, mut out: Set<str>) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
+    for e in std.os.list_dir(dir)? {
+        if e.name == "." || e.name == ".." { continue }
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir { declared_in(path, mut out)?; continue }
+        if !path.ends_with(".blood") || path.ends_with("_tests.blood") { continue }
+        let ns = "std"
+        for line in std.text.lines(std.sys.Fs.read_text(path)?) {
+            if line.starts_with("namespace ") { ns = line[10..line.len()].trim().replace(";", ""); continue }
+            for word in ["fn ", "const "] {
+                let at = std.text.find(line, word) ?? continue
+                let rest = line[at + word.len()..line.len()]
+                let name = for i in 0..rest.len() { if rest.byte(i) == '<' || rest.byte(i) == '(' || rest.byte(i) == ':' { break rest[0..i].clone() } } else { continue }
+                let _ = out.insert(if name.starts_with("std.") { name } else { "$ns.$name" })
+            }
+        }
+    }
+}
+test "js: every `std` function the runtime has itself is still one of `std`" {
+    let names: Set<str> = Set.new()
+    provide { std.os.Libc, std.sys.SystemFs } { declared_in("std", mut names)? }
+    let gone = [name.clone() for (name, _) in NATIVE if name.starts_with("std.") && !names.contains(name)]
+    for (name, _) in PAUSING { if !names.contains(name) { gone.push(name.clone()) } }
+    assert gone == []
+}
+
+/// The types of `std` that the runtime makes or takes apart itself: file, name and fields.
+priv const MADE: [(str, str, str); 9] = [
+    ("std/bytes.blood", "std.bytes.Bytes", "data: buf<u8>, len: u64"),
+    ("std/path/os_path.blood", "OsPath", "raw: Vec<u8>"),
+    ("std/sys/env.blood", "std.sys.EnvEntryBytes", "key: std.bytes.Bytes, value: std.bytes.Bytes"),
+    ("std/sys.blood", "std.sys.IoError", "kind: std.sys.IoKind, path: str"),
+    ("std/sys.blood", "std.sys.IoKind", "NotFound, Denied, Exists, NotDir, IsDir, Invalid, Other { code: i32 }, NotEmpty, TimedOut, BrokenPipe, UnexpectedEof, WouldBlock, NotPermitted"),
+    ("std/sys.blood", "std.sys.Command", "program: str, args: std.Vec<str>, cwd: str, env: std.Option<std.Vec<str>>, stdout: std.sys.Stream, stderr: std.sys.Stream, timeout_ns: u64, raw_win_args: std.Option<str>"),
+    ("std/sys.blood", "std.sys.Output", "status: std.sys.Exit, stdout: str, stderr: str, timed_out: bool, elapsed_ms: u64"),
+    ("std/sys/fs.blood", "std.sys.Stat", "kind: std.sys.FileKind, len: u64, modified: std.time.Timestamp, inode: u64, inode_hi: u64, mode: u16, dev: u64, changed: std.time.Timestamp, nlink: u64"),
+    ("std/sys/fs.blood", "std.sys.DirEntry", "name: str, kind: std.sys.FileKind, hidden: bool"),
+]
+test "js: the `std` types the runtime makes itself have the fields it gives them" {
+    for (path, name, want) in MADE {
+        let text = provide { std.sys.SystemFs } { std.sys.Fs.read_text(path)? }
+        let at = std.text.find(text, " $name {\n") ?? 0
+        let fields: Vec<str> = []
+        for line in std.text.lines(text[at..std.text.find_from(text, "\n}", at) ?? at]) {
+            let field = std.text.split(line.trim().replace("pub ", "").replace("priv ", ""), " = ")[0].clone()
+            if !field.starts_with("///") && !field.ends_with("$name {") { fields.push(if field.ends_with(",") { field[0..field.len() - 1].clone() } else { field }) }
+        }
+        assert "$name: ${std.text.join(fields, ", ")}" == "$name: $want"
+    }
+}
+
+test "js: a source map says where each part of a module is from" {
+    // Two lines: one part from line 3, column 5 of the first file, then one from line 1, column 1 of
+    // the second, after a character that takes two columns.
+    let (plain, trace) = unmark("${mark(0, 3 * COLS + 5)}ab\n\u{1F600}${mark(1, COLS + 1)}c", ["a.blood", "b.blood"])
+    assert plain == "ab\n\u{1F600}c"
+    // [0, 0, 2, 4], then [2, 1, -2, -4] as differences.
+    assert trace.mappings == "AAEI;ECFJ"
+    // The place counts from where the item starts in its file, and a line that follows starts at 1.
+    assert places_of("a\nbc", [.Some(0), .Some(3), .None], 7, 9) == [7 * COLS + 9, 8 * COLS + 2, 0]
+}

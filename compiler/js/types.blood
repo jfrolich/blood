@@ -1,0 +1,433 @@
+/// TypeScript declarations: a `.d.ts` beside each module of the project, so TypeScript code that
+/// imports one is checked against its Blood signatures. A type is declared in the module of its
+/// namespace, and another module names it as `shared.Note`, as Blood does.
+namespace blood.js
+
+/// What a type of `std`, `pkg/js` or `pkg/react` is called in TypeScript. `#0` is its first argument.
+priv const GIVEN: [(str, str); 53] = [
+    ("std.Option", "#0 | undefined"), ("std.Vec", "#0[]"), ("std.Set", "$$.BloodSet<#0>"),
+    ("std.Map", "$$.BloodMap<#0, #1>"), ("std.OrderedMap", "$$.BloodMap<#0, #1>"),
+    ("js.Fn", "#0"), ("js.Bytes", "Uint8Array"),
+    ("std.Eq", "$$.Eq<#0>"), ("std.Ord", "$$.Ord<#0>"), ("std.Show", "$$.Show<#0>"), ("std.Hash", "$$.Hash<#0>"), ("js.Promise", "Promise<#0>"), ("js.Value", "unknown"), ("js.Text", "string"),
+    ("js.Record", "Record<string, #0>"), ("js.Node", "HTMLElement"), ("js.Response", "Response"), ("js.Error", "Error"),
+    ("react.Element", "React.ReactNode"), ("react.Component", "React.ComponentType<#0>"), ("react.Context", "React.Context<#0>"),
+    ("react.Setter", "React.Dispatch<React.SetStateAction<#0>>"), ("react.Dispatch", "(message: #0) => void"),
+    ("react.Ref", "React.RefObject<#0>"), ("react.FormData", "FormData"), ("react.Start", "React.TransitionStartFunction"),
+    ("react.Attrs", "React.HTMLAttributes<HTMLElement>"), ("react.SvgAttrs", "React.SVGAttributes<SVGElement>"), ("react.Style", "React.CSSProperties"),
+    ("react.Event", "#0"), ("react.Plain", "React.SyntheticEvent"), ("react.Mouse", "React.MouseEvent"), ("react.Pointer", "React.PointerEvent"),
+    ("react.Drag", "React.DragEvent"), ("react.Wheel", "React.WheelEvent"), ("react.Touch", "React.TouchEvent"), ("react.Keyboard", "React.KeyboardEvent"),
+    ("react.Change", "React.ChangeEvent<HTMLInputElement>"), ("react.Submit", "React.FormEvent<HTMLFormElement>"), ("react.Focus", "React.FocusEvent"),
+    ("react.Clipboard", "React.ClipboardEvent"), ("react.Composition", "React.CompositionEvent"), ("react.Animation", "React.AnimationEvent"),
+    ("react.Transition", "React.TransitionEvent"), ("react.Toggle", "React.ToggleEvent"), ("std.tasks.Tasks", "unknown"),
+    ("js.Iterable", "Iterable<#0>"), ("js.Cursor", "Iterator<#0>"), ("js.Stream", "AsyncIterable<#0>"), ("js.Reader", "unknown"),
+    ("js.Out", "{ give(item: #0): Promise<void> }"), ("js.Yield", "void"), ("js.Generator", "Generator<any, #0, any>"),
+]
+
+/// One `.d.ts` being written.
+priv struct Space { text: str = "", taken: Set<str> = Set.new(), others: Map<str, str> = Map.new() }
+///
+/// `loose` for `checks.blood`: a type is written out in place, `open` holds those around it, and
+/// `out` is set for what a library gives rather than takes.
+priv struct Types { spaces: Map<str, Space> = Map.new(), seen: Set<str> = Set.new(), w: view Whole, loose: bool = false, out: bool = false, open: Vec<str> = [] }
+/// Where a type is read: the paths in `types` start at row `at` of the member's table, and the text
+/// goes to the module of `ns`.
+/// `itself` is what the type a trait is for is called.
+priv struct Place { m: view Member, types: view blood.Types, at: Option<u32>, ns: str, itself: str = "" }
+
+priv fn write_types(items: Vec<Item>, w: Whole) -> Vec<File> {
+    let d = Types { w }
+    for it in items {
+        if !it.public || is_std(it.name) { continue }
+        write_space(mut d.spaces, it.ns) { mut s => let _ = s.taken.insert(it.js.clone()) }
+    }
+    for it in items {
+        if !it.public || is_std(it.name) { continue }
+        let .Some(m) = w.members.get_view_str(it.name) else { continue }
+        let text = declaration(mut d, m, it)
+        if !text.is_empty() { write_type(mut d, it.ns, "\n$text\n") }
+    }
+    let out: Vec<File> = []
+    let runtime = false
+    for (ns, s) in d.spaces.entries() {
+        if s.text.is_empty() { continue }
+        let file = "${module_path(ns)}.d.ts"
+        let head: str = "// Written by `blood build --emit js`.\n"
+        if s.text.contains("React.") { head.push("import type * as React from \"react\";\n") }
+        if s.text.contains("$$.") { head.push("import type * as $$ from \"${import_path(file, "blood-runtime.js")}\";\n"); runtime = true }
+        for (other, alias) in s.others.entries() { head.push("import type * as $alias from \"${import_path(file, "${module_path(other)}.js")}\";\n") }
+        out.push(File { path: file, text: "$head${s.text}" })
+    }
+    if runtime || (out.any { f => f.text.contains("BloodError") }) { out.push(File { path: "blood-runtime.d.ts", text: RUNTIME_TYPES }) }
+    out
+}
+/// Changes the file of a namespace, which starts out empty.
+priv fn write_space(mut spaces: Map<str, Space>, ns: str, change: |mut Space| -> ()) {
+    if !spaces.contains(ns) { spaces.insert(ns.clone(), Space {}) }
+    let _ = spaces.modify(ns, change)
+}
+priv fn write_type(mut d: Types, ns: str, text: str) {
+    write_space(mut d.spaces, ns) { mut s => s.text.push(text) }
+}
+
+/// The export of one definition.
+priv fn declaration(mut d: Types, m: Member, it: Item) -> str {
+    let p = Place { m, types: m.sig.types, at: m.own, ns: it.ns.clone() }
+    match m.sig.node {
+        .Const { ty, .. } => "export const ${it.js}: ${ts_type(mut d, p, ty)};"
+        .Fn { params, ret, fails, .. } => {
+            if once_of(m) is .Some { return "export const ${it.js}: ${ts_type(mut d, p, ret)};" }
+            let fact = fact_of(d.w.facts, m.name)
+            let (component, stops, waits, yields) = (fact.kind is .Component, fact.stops, fact.waits.is_some(), fact.yields.is_some())
+            let services = [name.clone() for name in needed(m, m.name, m.sig) if name != TASKS]
+            let takes: Vec<str> = []
+            for i in 0..params.len() { takes.push("${ts_name(it, i)}: ${ts_param(mut d, p, params[i])}") }
+            if component {
+                // Services and dictionaries come as props.
+                let more = ["${bound_prop(b.of, b.param)}: ${b.ts}" for b in ts_bounds(mut d, p, m.sig)]
+                for name in services { more.push("${service_prop(name)}: ${ts_service(mut d, p, name)}") }
+                let whole = if params.len() > 0 { ts_type(mut d, p, params[0].ty) } else { "" }
+                if more.len() > 0 { whole = "${if whole.is_empty() { "" } else { "$whole & " }}{ ${std.text.join(more, "; ")} }" }
+                if whole.is_empty() { takes.clear() } else { takes = ["${if params.len() > 0 { ts_name(it, 0) } else { "props" }}: $whole"] }
+            } else {
+                takes.append_move(ts_bound_params(mut d, p, m.sig, takes))
+                for name in services { takes.push("${camel(service_word(name))}: ${ts_service(mut d, p, name)}") }
+                if stops && waits { takes.push("signal?: AbortSignal") }
+            }
+            let gives = ts_type(mut d, p, ret)
+            if waits { gives = "Promise<$gives>" }
+            if yields { gives = "Generator<any, $gives, any>" }
+            let head = if it.main { "export default function" } else { "export function" }
+            "${ts_throws([(row_label(m, m.row(f)) ?? "").to_owned() for f in fails])}$head ${it.js}${ts_generics(m.sig.generics.len())}(${std.text.join(takes, ", ")}): $gives;"
+        }
+        .Refined { base, .. } => "export function ${it.js}(value: ${ts_type(mut d, p, base)}): boolean;"
+        .Layer { state, services, needs, .. } => {
+            let takes = ["${ts_name(it, i)}: ${ts_type(mut d, p, state[i].ty)}" for i in 0..state.len()]
+            for n in needs {
+                let row = m.row(n) ?? continue
+                let name = row_label(m, .Some(row)) ?? ""
+                if m.env.sig_view(row.to_u64()).takes_evidence() && name != TASKS { takes.push("${camel(service_word(name))}: ${ts_service(mut d, p, name)}") }
+            }
+            let gives = std.text.join([ts_service(mut d, p, row_label(m, m.row(s)) ?? "") for s in services], " & ")
+            if takes.len() == 0 { "export const ${it.js}: $gives;" } else { "export const ${it.js}: (${std.text.join(takes, ", ")}) => $gives;" }
+        }
+        // What a function with a bound takes: `OrdForPrice`.
+        .Impl { target, args, self_ty, .. } => {
+            let row = m.row(target) ?? return ""
+            let given: Vec<str> = [ts_type(mut d, p, self_ty)]
+            for a in args { given.push(ts_type(mut d, p, a)) }
+            let of = ts_named(mut d, p, row, given)
+            let takes = ts_bound_params(mut d, p, m.sig, [])
+            if takes.len() == 0 { "export const ${it.js}: $of;" } else { "export const ${it.js}: ${ts_generics(m.sig.generics.len())}(${std.text.join(takes, ", ")}) => $of;" }
+        }
+        _ => ""
+    }
+}
+/// The bounds of a definition that JavaScript passes an object for, and the type of each.
+priv struct TsBound { param: u64, of: str, ts: str }
+priv fn ts_bounds(mut d: Types, p: Place, sig: blood.Sig) -> Vec<TsBound> {
+    let out: Vec<TsBound> = []
+    for i in 0..sig.generics.len() {
+        for b in sig.generics[i].bounds {
+            let row = p.m.row(b.target) ?? continue
+            let of = (row_label(p.m, .Some(row)) ?? "").to_owned()
+            if !takes_dictionary(d.w, p.m, row) { continue }
+            let given: Vec<str> = [ts_letter(i)]
+            for a in b.args { given.push(ts_type(mut d, p, a)) }
+            let ts = if of == "std.Clone" { "(value: ${ts_letter(i)}) => ${ts_letter(i)}" } else { ts_named(mut d, p, row, given) }
+            out.push(TsBound { param: i, of, ts })
+        }
+    }
+    out.sort_by { a, b => bound_place(a.param, a.of).cmp(bound_place(b.param, b.of)) }
+    out
+}
+/// The same as parameters after `takes`: `ord: $.Ord<T>`.
+priv fn ts_bound_params(mut d: Types, p: Place, sig: blood.Sig, takes: Vec<str>) -> Vec<str> {
+    let taken = Set.new<str>()
+    for t in takes { let _ = taken.insert(t[0..std.text.find(t, ":") ?? t.len()].clone()) }
+    let out: Vec<str> = []
+    for b in ts_bounds(mut d, p, sig) {
+        let name = free_name(camel(snake(b.of[last_dot(b.of)..b.of.len()])), taken)
+        let _ = taken.insert(name.clone())
+        out.push("$name: ${b.ts}")
+    }
+    out
+}
+/// The first variables of a definition are its parameters.
+priv fn ts_name(it: Item, i: u64) -> str {
+    let name = if i < it.vars.len() { camel(it.vars[i].name) } else { "" }
+    if !is_name(name) || is_reserved(name) { "abcdefgh"[i % 8..i % 8 + 1].clone() } else { name }
+}
+priv fn ts_generics(n: u64) -> str {
+    if n == 0 { return "" }
+    "<${std.text.join([ts_letter(i) for i in 0..n], ", ")}>"
+}
+priv fn ts_letter(i: u64) -> str { "TUVWXYZ"[i % 7..i % 7 + 1].clone() }
+priv fn ts_throws(fails: Vec<str>) -> str {
+    if fails.len() == 0 { return "" }
+    let named = [if f == "js.Error" { "an `Error`" } else { "a `BloodError` of type `$f`" } for f in fails]
+    "/** Throws ${std.text.join(named, " or ")}. */\n"
+}
+/// A parameter: a list that is only lent is one the function leaves alone.
+priv fn ts_param(mut d: Types, p: Place, given: blood.SigParam) -> str {
+    let text = ts_type(mut d, p, given.ty)
+    match given.binder {
+        .Mut => if text.starts_with("readonly ") { "number[]" } else if text.ends_with("[]") || p.types.nodes[blood.Ordinal.index(given.ty)] is .Named { slot, .. } && ts_is_owned(p, slot) { text } else { "{ v: $text }" }
+        .View => if text.ends_with("[]") { "readonly $text" } else { text }
+        _ => text
+    }
+}
+priv fn ts_is_owned(p: Place, slot: blood.SlotPath) -> bool {
+    let .Some(row) = ts_row(p, slot) else { return false }
+    p.m.env.sig_view(row.to_u64()).node is .Struct { ownership, .. } && !ownership.is_copy()
+}
+priv fn ts_row(p: Place, slot: blood.SlotPath) -> Option<u32> { if p.at is .Some(row) { blood.sig_walk(p.m.env, row, slot, 0) } else { blood.row_at(p.m.env, slot) } }
+
+priv fn ts_type(mut d: Types, p: Place, t: blood.TyId) -> str {
+    match p.types.nodes[blood.Ordinal.index(t)] {
+        .Unit => "void"
+        .Never => "never"
+        .Bool => "boolean"
+        // One past 2^53 is a `bigint`.
+        .Int { bits: 64, .. } => "$$.Long"
+        .Int | .Float => "number"
+        .Str => "string"
+        .Param { index } => ts_letter(index.to_u64())
+        .View { elem } | .Mut { elem } => ts_type(mut d, p, elem)
+        // The bytes of a text are a `Uint8Array`.
+        .Slice { elem } if p.types.nodes[blood.Ordinal.index(elem)] is .Int { signed: false, bits: 8 } => "readonly number[] | $$.Bytes"
+        .Slice { elem } | .Buf { elem } | .Array { elem, .. } => "${ts_group(ts_type(mut d, p, elem))}[]"
+        .Simd { .. } => "number[]"
+        .Tuple { items } => "${if d.loose && d.out { "readonly " } else { "" }}[${std.text.join([ts_type(mut d, p, i) for i in items], ", ")}]"
+        .Fn { params, ret } | .Closure { params, ret, .. } => {
+            let takes: Vec<str> = []
+            d.out = !d.out
+            for i in 0..params.len() { takes.push("${"abcdefgh"[i % 8..i % 8 + 1]}: ${ts_type(mut d, p, params[i].ty)}") }
+            d.out = !d.out
+            "(${std.text.join(takes, ", ")}) => ${ts_type(mut d, p, ret)}"
+        }
+        .Named { slot, args } => {
+            if slot.slots.len() == 0 && !p.itself.is_empty() { return p.itself.clone() }
+            let .Some(row) = ts_row(p, slot) else { return "unknown" }
+            let inside = [ts_type(mut d, p, a) for a in args]
+            if (row_label(p.m, .Some(row)) ?? "") == "std.Option" && ts_may_be_absent(p, args[0]) { return "$$.Option<${inside[0]}>" }
+            if d.loose && d.out && (row_label(p.m, .Some(row)) ?? "") == "std.Option" { return "${ts_group(inside[0])} | null | undefined" }
+            ts_named(mut d, p, row, inside)
+        }
+        _ => "unknown"
+    }
+}
+/// Whether `.Some` of the type is marked, as `may_be_absent` says of a graph's.
+priv fn ts_may_be_absent(p: Place, t: blood.TyId) -> bool {
+    match p.types.nodes[blood.Ordinal.index(t)] {
+        .View { elem } | .Mut { elem } => ts_may_be_absent(p, elem)
+        .Param | .Unit => true
+        .Named { slot, .. } => (row_label(p.m, ts_row(p, slot)) ?? "") == "std.Option"
+        _ => false
+    }
+}
+priv fn ts_named(mut d: Types, p: Place, row: u32, args: Vec<str>) -> str {
+    let name = (row_label(p.m, .Some(row)) ?? return "unknown").to_owned()
+    if d.loose && name == "js.Value" { return "any" }
+    if d.loose && !d.out && name == "react.Element" { return "React.JSX.Element" }
+    for (known, text) in GIVEN {
+        if known != name { continue }
+        let out = text.clone()
+        for i in 0..args.len() { out = out.replace("#$i", if text.starts_with("#") && text.len() > 2 { ts_group(args[i]) } else if known == "react.Ref" && args[i] == "HTMLElement" { "HTMLElement | null" } else { args[i].clone() }) }
+        return out
+    }
+    if d.loose { return written_out(mut d, p.m, row, name, args) }
+    declare_type(mut d, p.m, row, name)
+    let ns = ts_home(name)
+    let short = name[last_dot(name)..name.len()].clone()
+    let given = if args.len() == 0 { "" } else { "<${std.text.join(args, ", ")}>" }
+    if ns == p.ns { return "$short$given" }
+    if d.spaces.get_view_str(p.ns) is .Some(s) && s.others.get_view_str(ns) is .Some(alias) { return "$alias.$short$given" }
+    let alias: str = ""
+    write_space(mut d.spaces, p.ns) { mut s =>
+        alias = free_name(camel(ns[last_dot(ns)..ns.len()]), s.taken)
+        let _ = s.taken.insert(alias.clone())
+        s.others.insert(ns.clone(), alias.clone())
+    }
+    "$alias.$short$given"
+}
+priv fn ts_home(name: str) -> str { name[0..if last_dot(name) > 0 { last_dot(name) - 1 } else { 0 }].clone() }
+priv fn ts_service(mut d: Types, p: Place, name: str) -> str {
+    for i in 0..p.m.env.names.len() { if p.m.env.names[i] == name { return ts_named(mut d, p, i.to_u32(), []) } }
+    "unknown"
+}
+/// A type that something joins or repeats, in parentheses when it is several.
+priv fn ts_group(s: str) -> str {
+    let depth: u64 = 0
+    for i in 0..s.len() {
+        match s.byte(i) {
+            '<' | '(' | '[' | '{' => depth += 1
+            ')' | ']' | '}' => depth -= 1
+            '>' => if i > 0 && s.byte(i - 1) == '=' { if depth == 0 { return "($s)" } } else { depth -= 1 }
+            '|' | '&' => if depth == 0 { return "($s)" }
+            _ => ()
+        }
+    }
+    s.clone()
+}
+
+/// Declares a struct, an enum, a refined type or a service in the module of its namespace.
+priv fn declare_type(mut d: Types, m: Member, row: u32, name: str) {
+    if !d.seen.insert(name.clone()) { return }
+    let sig = m.env.sig_view(row.to_u64())
+    let p = Place { m, types: sig.types, at: .Some(row), ns: ts_home(name) }
+    let short = "${name[last_dot(name)..name.len()]}${ts_generics(sig.generics.len())}"
+    let text = match sig.node {
+        // A binding's type: whatever the library gave.
+        .Struct { fields, .. } if fields.len() == 1 && fields[0].name == "raw" && fields[0].private => "export type $short = unknown;"
+        .Struct { fields, .. } => {
+            let out: str = "export interface $short {\n"
+            // The rest of what the library gave.
+            for f in fields { if f.name == "raw" && f.private { continue }; out.push("  ${ts_field(mut d, p, sig, f, struct_field(d.w, name, f.name))};\n") }
+            out.push("}")
+            out
+        }
+        .Enum => "export type $short = ${ts_union(mut d, p, sig, name)};"
+        .Refined { base, .. } => "export type $short = ${ts_type(mut d, p, base)};"
+        .Service { ops, .. } => {
+            let out: str = "export interface $short {\n"
+            for i in 0..ops.len() { out.push("  ${ts_method(mut d, p, op_key(name, i.to_u32()), ops[i], sig, false)};\n") }
+            out.push("}")
+            out
+        }
+        // `Self` is the first of an interface's own parameters.
+        .Trait { ops, .. } => {
+            let own = Place { m, types: sig.types, at: .Some(row), ns: ts_home(name), itself: "Self" }
+            let more: Vec<str> = ["Self"]
+            for i in 0..sig.generics.len() { more.push(ts_letter(i)) }
+            let out: str = "export interface ${name[last_dot(name)..name.len()]}<${std.text.join(more, ", ")}> {\n"
+            for i in 0..ops.len() { out.push("  ${ts_method(mut d, own, op_key(name, i.to_u32()), ops[i], sig, true)};\n") }
+            out.push("}")
+            out
+        }
+        _ => "export type $short = unknown;"
+    }
+    write_type(mut d, p.ns, "\n$text\n")
+}
+/// The values of an enum.
+priv fn ts_union(mut d: Types, p: Place, sig: blood.Sig, name: str) -> str {
+    let blood.SigNode.Enum { variants, .. } = sig.node else { return "never" }
+    let untagged = d.w.untagged.contains(name)
+    let all: Vec<str> = []
+    for v in variants {
+        let word = if d.w.cases.lookup(name) is .Some(style) { quoted(styled(style, snake(v.name))) } else { quoted(v.name) }
+        if v.fields.len() == 0 { all.push(word); continue }
+        if untagged { all.push(ts_group(ts_type(mut d, p, v.fields[0].ty))); continue }
+        let parts: Vec<str> = ["$$: $word"]
+        for f in v.fields { parts.push(ts_field(mut d, p, sig, f, js_field(f.name))) }
+        all.push("{ ${std.text.join(parts, "; ")} }")
+    }
+    let once: Vec<str> = []
+    for one in all { if !once.contains(one) { once.push(one.clone()) } }
+    std.text.join(once, " | ")
+}
+/// A method of a service or a trait. One of a trait changes a `Self` through a cell.
+priv fn ts_method(mut d: Types, p: Place, key: str, op: blood.SigOp, sig: blood.Sig, generic: bool) -> str {
+    let fact = fact_of(d.w.facts, key)
+    let (stops, waits, yields) = (fact.stops, fact.waits.is_some(), fact.yields.is_some())
+    let takes: Vec<str> = []
+    for k in 0..op.params.len() {
+        let text = if generic && lends_cell(sig, op, k) { "{ v: ${ts_type(mut d, p, op.params[k].ty)} }" } else { ts_param(mut d, p, op.params[k]) }
+        takes.push("${"abcdefgh"[k % 8..k % 8 + 1]}: $text")
+    }
+    if stops && waits { takes.push("signal?: AbortSignal") }
+    let gives = ts_type(mut d, p, op.ret)
+    "${js_field(op.name)}(${std.text.join(takes, ", ")}): ${if waits { "Promise<$gives>" } else if yields { "Generator<any, $gives, any>" } else { gives }}"
+}
+priv fn ts_field(mut d: Types, p: Place, sig: blood.Sig, f: blood.SigField, name: str) -> str {
+    let text = ts_type(mut d, p, f.ty)
+    // Only `js.unset()` and `.None` may be left out: JavaScript doesn't fill in the other defaults.
+    let unset = f.default is .Some(at) && sig.values[at.to_u64()] is .Call { callee, .. } && (row_label(p.m, ts_row(p, callee)) ?? "") == "js.unset"
+    "${if is_name(name) { name.clone() } else { quoted(name) }}${if unset || text.ends_with(" | undefined") || text.starts_with("$$.Option<") { "?" } else { "" }}: $text"
+}
+
+priv const RUNTIME_TYPES: str = """
+// Written by `blood build --emit js`.
+
+/** What a `fail` in Blood throws: `type` names what failed, such as `"app.Missing"`. */
+export class BloodError extends Error {
+  readonly type: string;
+  readonly value: unknown;
+}
+/** A bug Blood stops on, such as an index past the end of a list or an overflow. */
+export class BloodTrap extends Error {}
+/** A 64-bit integer: a `number` up to 2^53, and a `bigint` past it. */
+export type Long = number | bigint;
+/** The value for a 64-bit parameter. Throws when it isn't a whole number of 64 bits. */
+export function long(value: number | bigint): Long;
+/** `Some` of a value that is `undefined` or a `Some` itself, which nothing else could tell from `None`. */
+export class Some<T> {
+  constructor(value: T);
+  readonly value: T;
+  private readonly some: unknown;
+}
+/** An `Option` whose value may itself be absent. */
+export type Option<T> = T | undefined | ([Extract<T, null | undefined | Some<any>>] extends [never] ? never : Some<Extract<T, null | undefined | Some<any>>>);
+/** `Some(value)`, marked when it has to be. */
+export function some<T>(value: T): Option<T>;
+/** Bytes a function only looks at. Blood's own lists of bytes are ordinary arrays. */
+export class Bytes extends Uint8Array {
+  private constructor();
+  private readonly bytes: unknown;
+}
+/** A `Uint8Array` for a function that takes bytes. It isn't copied. */
+export function bytes(value: Uint8Array): Bytes;
+
+/** A `Map` that compares keys by their contents. */
+export class BloodMap<K, V> implements Map<K, V> {
+  constructor(entries?: Iterable<readonly [K, V]>);
+  private readonly names: unknown;
+  readonly size: number;
+  readonly [Symbol.toStringTag]: string;
+  has(key: K): boolean;
+  get(key: K): V | undefined;
+  set(key: K, value: V): this;
+  delete(key: K): boolean;
+  clear(): void;
+  keys(): MapIterator<K>;
+  values(): MapIterator<V>;
+  entries(): MapIterator<[K, V]>;
+  forEach(f: (value: V, key: K, map: Map<K, V>) => void): void;
+  [Symbol.iterator](): MapIterator<[K, V]>;
+}
+/** A `Set` that compares items by their contents. */
+export class BloodSet<T> {
+  constructor(items?: Iterable<T>);
+  private readonly names: unknown;
+  readonly size: number;
+  readonly [Symbol.toStringTag]: string;
+  has(item: T): boolean;
+  add(item: T): this;
+  delete(item: T): boolean;
+  clear(): void;
+  keys(): SetIterator<T>;
+  values(): SetIterator<T>;
+  entries(): SetIterator<[T, T]>;
+  forEach(f: (item: T, again: T, set: Set<T>) => void): void;
+  [Symbol.iterator](): SetIterator<T>;
+}
+
+/** What a function with a bound such as `T: Ord` takes. A Blood `impl` is one: `OrdForPrice`. */
+export interface Eq<T> { eq(a: T, b: T): boolean }
+export interface Ord<T> {
+  cmp(a: T, b: T): "Less" | "Equal" | "Greater";
+  /** Whether nothing compares with the value, as with `NaN`. */
+  unordered(value: T): boolean;
+}
+export interface Show<T> { show(value: T): string }
+export interface Hash<T> { hash(value: T): Long; readonly plain?: boolean }
+/** The same for numbers, text and booleans. */
+export const eqScalar: Eq<number | bigint | string | boolean>;
+export const ordScalar: Ord<number | bigint | boolean>;
+export const ordText: Ord<string>;
+export const showScalar: Show<number | bigint | string | boolean>;
+export const showFloat: Show<number>;
+/** For a bound of `Clone`: a value nothing changes is its own copy, and `share` makes one of any other. */
+export function same<T>(value: T): T;
+export function share<T>(value: T): T;
+
+"""

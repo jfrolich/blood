@@ -1,0 +1,311 @@
+/// Copies that share. `.clone()` of a part of something, such as a row of a list, is the same object
+/// with a mark (`$.share`), and that of a whole value copies one level and marks the parts both now
+/// hold (`$.clone`). So a row nobody changed stays the same object, which is how React sees that it
+/// can keep what it drew. In return a marked part is copied before a write goes through it
+/// (`$.own`), a variable that changes starts with an unmarked value (`$.mine`), and what moves out
+/// of a marked value takes the mark along (`$.out`).
+///
+/// Only the parts of a type the program clones can carry a mark; every other type prints as plain
+/// reads and writes. `Copy` types are never changed in place, so they need no mark at all.
+namespace blood.js
+
+/// The types that can carry a mark, by `share_key`, and the declared types whose fields do.
+priv struct Shares { keys: Set<str>, open: Vec<str>, seen: Set<str> }
+
+/// A type's outline: `app.Row`, `[app.Row]` for any list, `(2)` for a pair. An `Option` is its
+/// value, `*` stands for a type parameter, and a scalar has none. `at` is the definition the type's
+/// paths start from.
+priv fn share_key(m: Member, types: blood.Types, at: Option<u32>, t: blood.TyId) -> str {
+    match types.nodes[blood.Ordinal.index(t)] {
+        .View { elem } | .Mut { elem } => share_key(m, types, at, elem)
+        .Slice { elem } | .Buf { elem } | .Array { elem, .. } => "[${share_key(m, types, at, elem)}]"
+        .Tuple { items } => "(${items.len()})"
+        .Param => "*"
+        .Named { slot, args } => match named_from(m, at, slot) {
+            n if n == "std.Option" && args.len() == 1 => share_key(m, types, at, args[0])
+            n if n == "std.Vec" && args.len() == 1 => "[${share_key(m, types, at, args[0])}]"
+            n => n.to_owned()
+        }
+        _ => ""
+    }
+}
+priv fn named_from(m: Member, at: Option<u32>, path: blood.SlotPath) -> view str from { m } {
+    row_label(m, if at is .Some(row) { blood.sig_walk(m.env, row, path, 0) } else { blood.row_at(m.env, path) }) ?? ""
+}
+/// Marks what a copy of a `t` shares: everything below it. With `whole`, the `t` itself is a part.
+priv fn share_type(m: Member, types: blood.Types, at: Option<u32>, t: blood.TyId, whole: bool, mut s: Shares) {
+    let key = share_key(m, types, at, t)
+    if whole && !key.is_empty() && key != "*" { let _ = s.keys.insert(key) }
+    match types.nodes[blood.Ordinal.index(t)] {
+        .View { elem } | .Mut { elem } => share_type(m, types, at, elem, whole, mut s)
+        .Slice { elem } | .Buf { elem } | .Array { elem, .. } => share_type(m, types, at, elem, true, mut s)
+        .Tuple { items } => for i in items { share_type(m, types, at, i, true, mut s) }
+        .Named { slot, args } => {
+            let name = named_from(m, at, slot)
+            for a in args { share_type(m, types, at, a, whole || name != "std.Option", mut s) }
+            if !(name == "std.Option" || name == "std.Vec" || name == "std.Map" || name == "std.Set") && s.seen.insert(name.to_owned()) { s.open.push(name.to_owned()) }
+        }
+        _ => ()
+    }
+}
+/// Adds what the clones in a body share.
+priv fn share_body(m: Member, g: blood.cfg.Cfg, mut s: Shares) {
+    for u in g.uses.rows { if u.how is .Copy { share_type(m, g.types, .None, g.places.rows[blood.Ordinal.index(u.place)].ty, true, mut s) } }
+    for op in g.ops.rows {
+        match op {
+            .Make { dst, shape: .Repeat, .. } => share_type(m, g.types, .None, g.temp_ty(dst), true, mut s)
+            .Intrinsic { type_args, .. } => for t in type_args { share_type(m, g.types, .None, t, true, mut s) }
+            // A function that clones its `T` says so in a bound.
+            .Call { callee: .Slot { slot }, type_args, .. } => {
+                let row = m.env.slot[slot.to_u64()]
+                let sig = m.env.sig_view(row.to_u64())
+                for p in 0..sig.generics.len() {
+                    if p >= type_args.len() { break }
+                    if (sig.generics[p].bounds.any { b => (row_label(m, blood.sig_walk(m.env, row, b.target, 0)) ?? "") == "std.Clone" }) { share_type(m, g.types, .None, type_args[p], true, mut s) }
+                }
+            }
+            _ => ()
+        }
+    }
+    for cl in g.closures.rows { share_body(m, cl.body, mut s) }
+}
+priv fn share_member(m: Member, mut s: Shares) {
+    for g in m.graphs { share_body(m, g, mut s) }
+}
+/// Goes on into the fields of every type found so far.
+priv fn share_fields(mut s: Shares, members: Map<str, Member>, load: |Vec<str>| -> Vec<Option<Member>> fails E) fails E {
+    while s.open.len() > 0 {
+        let others: Vec<str> = []
+        for name in move std.mem.take(mut s.open) { if members.get_view_str(name) is .Some(m) { share_parts(m, mut s) } else { others.push(name) } }
+        for one in move load(others)? { if one is .Some(m) { share_parts(m, mut s) } }
+    }
+}
+priv fn share_parts(m: Member, mut s: Shares) {
+    match m.sig.node {
+        .Struct { fields, .. } => for f in fields { share_type(m, m.sig.types, m.own, f.ty, true, mut s) }
+        .Enum { variants, .. } => for v in variants { for f in v.fields { share_type(m, m.sig.types, m.own, f.ty, true, mut s) } }
+        _ => ()
+    }
+}
+
+/// Whether a value of this type can carry a mark.
+priv fn can_share(c: Low, m: Member, g: blood.cfg.Cfg, t: blood.TyId) -> bool {
+    if c.w.shares.len() == 0 || is_value(m, g, t) { return false }
+    // Its payload may have been marked before it went in.
+    if is_untagged(c.w.untagged, m, g, t) { return true }
+    let key = share_key(m, g.types, .None, t)
+    key.contains("*") || c.w.shares.contains(key) || key.starts_with("[") && c.w.shares.contains("[*]")
+}
+
+// What a body takes from a value it was given or found.
+
+/// Whether a temp of this type can hold a value of its own, and not only look at someone else's.
+priv fn holds(m: Member, g: blood.cfg.Cfg, t: blood.TyId) -> bool { !(g.types.nodes[blood.Ordinal.index(t)] is .View | .Mut | .Slice) && !is_value(m, g, t) }
+
+/// Finds the locals whose value, or a part of it, goes on to a place that keeps it.
+priv fn find_taken(mut c: Low, m: Member, root: blood.cfg.Cfg) {
+    c.taken_from = [c.touched.contains(i.to_u32()) for i in 0..root.locals.rows.len()]
+    if c.w.shares.len() == 0 { return }
+    while take_from(mut c, m, root) { continue }
+}
+priv fn take_from(mut c: Low, m: Member, g: blood.cfg.Cfg) -> bool {
+    let news = false
+    let _ = taken_temps(mut c, m, g, mut news)
+    for cl in g.closures.rows { if take_from(mut c, m, cl.body) { news = true } }
+    news
+}
+/// The temps of one graph that do; `news` when that shows the same of another local.
+priv fn taken_temps(mut c: Low, m: Member, g: blood.cfg.Cfg, mut news: bool) -> Vec<bool> {
+    let taken: Vec<bool> = Vec.filled(g.temps.rows.len(), false)
+    for b in g.blocks.rows {
+        match b.term {
+            .Return { value } | .Raise { value, .. } => taken[blood.Ordinal.index(value)] = holds(m, g, g.temp_ty(value))
+            _ => ()
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for k in 0..g.ops.rows.len() {
+            let op = g.ops.rows[g.ops.rows.len() - 1 - k]
+            let from: Vec<blood.cfg.TempId> = []
+            let places: Vec<blood.cfg.PlaceId> = []
+            match op {
+                .Read { dst, site } => if taken[blood.Ordinal.index(dst)] && !(g.uses.rows[blood.Ordinal.index(site)].how is .Copy | .Mut) { places.push(g.uses.rows[blood.Ordinal.index(site)].place) }
+                .Bind { local, site } => if c.taken_from[blood.Ordinal.index(local)] { places.push(g.uses.rows[blood.Ordinal.index(site)].place) }
+                .Fill { dst, src } => {
+                    let to = g.places.rows[blood.Ordinal.index(dst)]
+                    let on = match to.root { .Local { local } => c.taken_from[blood.Ordinal.index(local)], .Temp { temp } => taken[blood.Ordinal.index(temp)], .Arena => true }
+                    if on || to.steps.len() > 0 { from.push(src) }
+                }
+                .Make { parts, .. } => from = parts.clone()
+                .Call { args, conventions, .. } => for i in 0..args.len() {
+                    match args[i] {
+                        .Temp { temp } => if i < conventions.len() && conventions[i] is .Move { from.push(temp) }
+                        .Site { site } => if g.uses.rows[blood.Ordinal.index(site)].how is .Move { places.push(g.uses.rows[blood.Ordinal.index(site)].place) }
+                    }
+                }
+                .Intrinsic { dst, args, .. } => for a in args {
+                    match a {
+                        .Temp { temp } => from.push(temp)
+                        .Site { site } => if g.uses.rows[blood.Ordinal.index(site)].how is .Move || taken[blood.Ordinal.index(dst)] { places.push(g.uses.rows[blood.Ordinal.index(site)].place) }
+                    }
+                }
+                .Closure { captures, .. } => for u in captures { if g.uses.rows[blood.Ordinal.index(u)].how is .Move { places.push(g.uses.rows[blood.Ordinal.index(u)].place) } }
+                _ => ()
+            }
+            for p in places {
+                match g.places.rows[blood.Ordinal.index(p)].root {
+                    .Temp { temp } => from.push(temp)
+                    .Local { local } => {
+                        let l = blood.Ordinal.index(local)
+                        if !c.taken_from[l] && !is_value(m, g, g.locals.rows[l].ty) { c.taken_from[l] = true; news = true; changed = true }
+                    }
+                    .Arena => ()
+                }
+            }
+            for t in from {
+                let i = blood.Ordinal.index(t)
+                if !taken[i] && holds(m, g, g.temp_ty(t)) { taken[i] = true; changed = true }
+            }
+        }
+    }
+    taken
+}
+
+/// Finds the locals that may be the very value another variable changes in place, which a mark on it
+/// would not stop: parameters, what changes here, and views of either.
+priv fn find_whole(mut c: Low, m: Member, root: blood.cfg.Cfg) {
+    c.whole = [c.touched.contains(i.to_u32()) || i < root.header.param_count.to_u64() for i in 0..root.locals.rows.len()]
+    if c.w.shares.len() == 0 { return }
+    while spread_whole(mut c, m, root) { continue }
+}
+priv fn spread_whole(mut c: Low, m: Member, g: blood.cfg.Cfg) -> bool {
+    let news = false
+    let makers = makers_of(g)
+    for cl in g.closures.rows {
+        for p in cl.params { if !c.whole[blood.Ordinal.index(p)] { c.whole[blood.Ordinal.index(p)] = true; news = true } }
+        if spread_whole(mut c, m, cl.body) { news = true }
+    }
+    for op in g.ops.rows {
+        let (local, is) = match op {
+            .Bind { local, site } => (local, place_is_whole(c, m, g, makers, g.uses.rows[blood.Ordinal.index(site)].place))
+            .Fill { dst, src } => {
+                let to = g.places.rows[blood.Ordinal.index(dst)]
+                let .Local { local } = to.root else { continue }
+                (local, to.steps.len() == 0 && temp_is_whole(c, m, g, makers, src))
+            }
+            _ => continue
+        }
+        if is && !c.whole[blood.Ordinal.index(local)] { c.whole[blood.Ordinal.index(local)] = true; news = true }
+    }
+    news
+}
+/// Whether the value of a place is a whole one, rather than a part that is only reached by `$.own`.
+priv fn place_is_whole(c: Low, m: Member, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.OpId>>, p: blood.cfg.PlaceId) -> bool {
+    let row = g.places.rows[blood.Ordinal.index(p)]
+    if row.up is .Some(up) {
+        let ty = g.places.rows[blood.Ordinal.index(up)].ty
+        // A `Vec` is its buffer, and an `Option` its value.
+        let same = match row.steps[row.steps.len() - 1] { .Field => is_named(m, g, ty, "std.Vec"), .VariantField => is_untagged(c.w.untagged, m, g, ty) || is_named(m, g, ty, "std.Option") && !may_be_absent(m, g, row.ty), .Deref | .UnionField => true, .Element => false }
+        return same && place_is_whole(c, m, g, makers, up)
+    }
+    match row.root {
+        .Local { local } => c.whole[blood.Ordinal.index(local)]
+        .Temp { temp } => temp_is_whole(c, m, g, makers, temp)
+        .Arena => true
+    }
+}
+priv fn temp_is_whole(c: Low, m: Member, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.OpId>>, t: blood.cfg.TempId) -> bool {
+    // A temp without a maker joins the values of several branches.
+    let .Some(op) = makers[blood.Ordinal.index(t)] else {
+        return for o in g.ops.rows { if o is .Fill { dst, src } && g.places.rows[blood.Ordinal.index(dst)].root is .Temp { temp } && temp == t && src != t && temp_is_whole(c, m, g, makers, src) { break true } } else { false }
+    }
+    match g.ops.rows[blood.Ordinal.index(op)] {
+        .Make => false
+        .Read { site, .. } => {
+            let u = g.uses.rows[blood.Ordinal.index(site)]
+            !(u.how is .Copy) && place_is_whole(c, m, g, makers, u.place)
+        }
+        .Call { dst, .. } => g.types.nodes[blood.Ordinal.index(g.temp_ty(dst))] is .View | .Mut | .Slice
+        .Intrinsic { row, .. } => !(blood.Name.name(row) == "buf_get" || blood.Name.name(row) == "buf_take")
+        _ => true
+    }
+}
+priv fn makers_of(g: blood.cfg.Cfg) -> Vec<Option<blood.cfg.OpId>> {
+    let makers: Vec<Option<blood.cfg.OpId>> = Vec.filled(g.temps.rows.len(), .None)
+    for i in 0..g.ops.rows.len() {
+        let dst = match g.ops.rows[i] {
+            .Read { dst, .. } | .Make { dst, .. } | .Call { dst, .. } | .Intrinsic { dst, .. } | .Pure { dst, .. } | .Closure { dst, .. } => dst
+            _ => continue
+        }
+        makers[blood.Ordinal.index(dst)] = .Some(blood.Ordinal.of(i))
+    }
+    makers
+}
+
+/// The functions whose result is always a value of its own, without a mark.
+priv fn find_fresh(w: Whole) -> Set<str> {
+    let fresh = Set.new<str>()
+    for m in w.members.values_view() { if m.body() is .Some && m.sig.node is .Fn && binding_of(m) is .None { let _ = fresh.insert(m.name.clone()) } }
+    let changed = true
+    while changed {
+        changed = false
+        for name in [n.clone() for n in fresh.items_view()] {
+            let .Some(m) = w.members.get_view_str(name) else { continue }
+            let .Some(g) = m.body() else { continue }
+            let makers = makers_of(g)
+            let all = for b in g.blocks.rows { if b.term is .Return { value } && !is_value(m, g, g.temp_ty(value)) && !is_fresh(w, fresh, m, g, makers, value, 0) { break false } } else { true }
+            if !all { let _ = fresh.remove(name); changed = true }
+        }
+    }
+    fresh
+}
+priv fn is_fresh(w: Whole, fresh: Set<str>, m: Member, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.OpId>>, t: blood.cfg.TempId, depth: u32) -> bool {
+    if depth > 8 { return false }
+    let .Some(op) = makers[blood.Ordinal.index(t)] else {
+        return for o in g.ops.rows { if o is .Fill { dst, src } && g.places.rows[blood.Ordinal.index(dst)].root is .Temp { temp } && temp == t && !is_fresh(w, fresh, m, g, makers, src, depth + 1) { break false } } else { true }
+    }
+    match g.ops.rows[blood.Ordinal.index(op)] {
+        // An `Option` is its value, and so is an untagged enum.
+        .Make { dst, parts, .. } => !(is_named(m, g, g.temp_ty(dst), "std.Option") || is_untagged(w.untagged, m, g, g.temp_ty(dst))) || parts.all { p => is_value(m, g, g.temp_ty(p)) || is_fresh(w, fresh, m, g, makers, p, depth + 1) }
+        .Call { callee, .. } => is_fresh_call(w, fresh, callee_name(m, callee))
+        .Read { site, .. } => {
+            // A local that is all this body made of it.
+            let row = g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)]
+            let .Local { local } = row.root else { return false }
+            if row.steps.len() > 0 || g.uses.rows[blood.Ordinal.index(site)].how is .Copy || blood.Ordinal.index(local) < g.header.param_count.to_u64() { return false }
+            let found = false
+            for o in g.ops.rows {
+                match o {
+                    .Bind { local: l, .. } => if l == local { return false }
+                    .Fill { dst, src } => {
+                        let to = g.places.rows[blood.Ordinal.index(dst)]
+                        if !(to.root is .Local { local: l } && l == local) || to.steps.len() > 0 { continue }
+                        if !is_fresh(w, fresh, m, g, makers, src, depth + 1) { return false }
+                        found = true
+                    }
+                    _ => ()
+                }
+            }
+            found
+        }
+        _ => false
+    }
+}
+priv fn is_fresh_call(w: Whole, fresh: Set<str>, name: str) -> bool {
+    if fresh.contains(name) { return true }
+    match native(w, name) {
+        .Some(code) => code == "[]" || code.starts_with("new ")
+        .None => false
+    }
+}
+
+/// The value a variable that changes in place starts with: its own copy of one that others hold.
+priv fn exclusive(c: Low, m: Member, g: Body, l: blood.LocalId, move value: Js) -> Js {
+    let row = g.cfg.locals.rows[blood.Ordinal.index(l)]
+    // A `mut` slice changes the list it looks at.
+    if row.binder is .Mut || !c.touched.contains(blood.Ordinal.index(l).to_u32()) || !holds(m, g.cfg, row.ty) || !can_share(c, m, g.cfg, row.ty) { return value }
+    if value.op is .Var && value.id >= g.temps && (value.id - g.temps).to_u64() < g.makers.len() && is_fresh(c.w, c.w.fresh, m, g.cfg, g.makers, blood.Ordinal.of((value.id - g.temps).to_u64()), 0) { return value }
+    js_rt("mine", [value])
+}

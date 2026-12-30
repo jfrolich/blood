@@ -1,0 +1,64 @@
+/// Source maps: where each part of a printed module comes from in the Blood source.
+namespace blood.js
+
+/// The `sources` and `mappings` of a version 3 source map.
+pub struct Trace { sources: Vec<str>, mappings: str }
+
+/// Takes the marks out of a module's text and says what each one meant.
+pub fn unmark(text: str, sources: Vec<str>) -> (str, Trace) {
+    let out: str = ""
+    let mappings: str = ""
+    // What the last segment said, since a segment holds only differences.
+    let last: [i64; 4] = [0; 4]
+    let shown: Option<(u64, u64)> = .None
+    let column: u64 = 0
+    let first = true
+    let i: u64 = 0
+    let plain: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b != 1 {
+            // Columns count halves of UTF-16: a byte that continues a character adds none.
+            if b == '\n' { mappings.push(";"); column = 0; last[0] = 0; first = true; shown = .None }
+            else if b >= 0xf0 { column += 2 } else if b < 0x80 || b >= 0xc0 { column += 1 }
+            i += 1
+            continue
+        }
+        out.push(text[plain..i])
+        // The last of several marks in a row is the one closest to the text.
+        let source: u64 = 0
+        let at: u64 = 0
+        while i < text.len() && text.byte(i) == 1 {
+            source = 0
+            at = 0
+            i += 1
+            while text.byte(i) != ' ' { source = source * 10 + (text.byte(i) - '0').to_u64(); i += 1 }
+            i += 1
+            while text.byte(i) != 2 { at = at * 10 + (text.byte(i) - '0').to_u64(); i += 1 }
+            i += 1
+        }
+        plain = i
+        if shown is .Some((s, a)) && s == source && a == at { continue }
+        shown = .Some((source, at))
+        let now: [i64; 4] = [column.to_i64(), source.to_i64(), (at / COLS).to_i64() - 1, (at % COLS).to_i64() - 1]
+        if !first { mappings.push(",") }
+        first = false
+        for k in 0..4 { vlq(now[k] - last[k], mut mappings) }
+        last = now
+    }
+    out.push(text[plain..text.len()])
+    (out, Trace { sources: sources.clone(), mappings })
+}
+
+priv const DIGITS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+/// Five bits per digit, the lowest first, and the sign in the lowest bit of all.
+priv fn vlq(n: i64, mut out: str) {
+    let left: u64 = if n < 0 { (0 - n).to_u64() * 2 + 1 } else { n.to_u64() * 2 }
+    loop {
+        let digit = left % 32
+        left /= 32
+        let d = if left > 0 { digit + 32 } else { digit }
+        out.push(DIGITS[d..d + 1])
+        if left == 0 { break }
+    }
+}

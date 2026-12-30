@@ -1,0 +1,208 @@
+/// Refuses to change a value after React has it. JSX and hooks keep the object they are given and
+/// may read it later, so a change after that shows in one place and not in another. The order
+/// counts: a list may be filled and then shown. What a hook gives, such as a state, React has from the start.
+namespace blood.js
+
+/// Follows one body of a component, a hook or a function that draws, from its first block on.
+pub fn check_late(m: Member, g: blood.cfg.Cfg, held: Map<u32, Vec<u64>>, facts: Facts) fails { Refused } {
+    let from: Vec<Vec<u32>> = [[] for _ in g.locals.rows]
+    find_origins(m, g, mut from)
+    let _ = follow(m, g, g, held, facts, from, Vec.filled(g.locals.rows.len(), false))?
+}
+
+/// Which locals each local took its value, or a view of it, from.
+priv fn find_origins(m: Member, g: blood.cfg.Cfg, mut from: Vec<Vec<u32>>) {
+    let makers = makers_of(g)
+    for op in g.ops.rows {
+        match op {
+            .Bind { local, site } => from[blood.Ordinal.index(local)].append_move(place_origins(m, g, makers, g.uses.rows[blood.Ordinal.index(site)].place, FUEL))
+            .Fill { dst, src } => if g.places.rows[blood.Ordinal.index(dst)].root is .Local { local } { from[blood.Ordinal.index(local)].append_move(origins(m, g, makers, src, FUEL)) }
+            _ => ()
+        }
+    }
+    for c in g.closures.rows { find_origins(m, c.body, mut from) }
+}
+priv const FUEL: u64 = 16
+
+/// The locals whose value a temp is, looks at, or has as a part.
+priv fn origins(m: Member, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.OpId>>, t: blood.cfg.TempId, fuel: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if fuel == 0 || is_value(m, g, g.temp_ty(t)) { return out }
+    let .Some(at) = makers[blood.Ordinal.index(t)] else {
+        // The sides of an `if` fill the temp that joins them.
+        for op in g.ops.rows { if op is .Fill { dst, src } && g.places.rows[blood.Ordinal.index(dst)].root is .Temp { temp } && temp == t && src != t { out.append_move(origins(m, g, makers, src, fuel - 1)) } }
+        return out
+    }
+    match g.ops.rows[blood.Ordinal.index(at)] {
+        .Read { site, .. } => {
+            let u = g.uses.rows[blood.Ordinal.index(site)]
+            if !(u.how is .Copy) { out.append_move(place_origins(m, g, makers, u.place, fuel - 1)) }
+        }
+        .Make { parts, .. } => for p in parts { out.append_move(origins(m, g, makers, p, fuel - 1)) }
+        .Intrinsic { args, .. } => for a in args { out.append_move(arg_origins(m, g, makers, a, fuel - 1)) }
+        // A call gives back a view of what it was lent, or something with what it took in it.
+        .Call { args, conventions, .. } => {
+            let view = g.types.nodes[blood.Ordinal.index(g.temp_ty(t))] is .View | .Mut | .Slice
+            for i in 0..args.len() { if view || takes(conventions, i) { out.append_move(arg_origins(m, g, makers, args[i], fuel - 1)) } }
+        }
+        _ => ()
+    }
+    out
+}
+priv fn place_origins(m: Member, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.OpId>>, p: blood.cfg.PlaceId, fuel: u64) -> Vec<u32> {
+    let place = g.places.rows[blood.Ordinal.index(p)]
+    if is_value(m, g, place.ty) || is_named(m, g, place.ty, UI) { return [] }
+    match place.root {
+        .Local { local } => [blood.Ordinal.index(local).to_u32()]
+        .Temp { temp } => origins(m, g, makers, temp, fuel)
+        .Arena => []
+    }
+}
+priv fn arg_origins(m: Member, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.OpId>>, a: blood.cfg.Arg, fuel: u64) -> Vec<u32> {
+    match a {
+        .Site { site } => {
+            let u = g.uses.rows[blood.Ordinal.index(site)]
+            if u.how is .Copy { [] } else { place_origins(m, g, makers, u.place, fuel) }
+        }
+        .Temp { temp } => origins(m, g, makers, temp, fuel)
+    }
+}
+priv fn takes(conventions: Vec<blood.Binder>, i: u64) -> bool { i < conventions.len() && conventions[i] is .Move }
+
+/// Whether a temp is what a hook gave, looks at it, or has it as a part, without a local in between.
+priv fn from_hook(m: Member, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.OpId>>, facts: Facts, t: blood.cfg.TempId, fuel: u64) -> bool {
+    if fuel == 0 || is_value(m, g, g.temp_ty(t)) { return false }
+    let .Some(at) = makers[blood.Ordinal.index(t)] else {
+        for op in g.ops.rows { if op is .Fill { dst, src } && g.places.rows[blood.Ordinal.index(dst)].root is .Temp { temp } && temp == t && src != t && from_hook(m, g, makers, facts, src, fuel - 1) { return true } }
+        return false
+    }
+    match g.ops.rows[blood.Ordinal.index(at)] {
+        .Read { site, .. } => place_from_hook(m, g, makers, facts, g.uses.rows[blood.Ordinal.index(site)].place, fuel - 1)
+        .Make { parts, .. } => parts.any { p => from_hook(m, g, makers, facts, p, fuel - 1) }
+        .Call { callee, .. } => fact_of(facts, called(m, callee)).kind is .Hook | .Use
+        _ => false
+    }
+}
+priv fn place_from_hook(m: Member, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.OpId>>, facts: Facts, p: blood.cfg.PlaceId, fuel: u64) -> bool {
+    let place = g.places.rows[blood.Ordinal.index(p)]
+    !is_value(m, g, place.ty) && place.root is .Temp { temp } && from_hook(m, g, makers, facts, temp, fuel)
+}
+
+/// Runs a body on what React holds when it starts, by local, and says what it holds after.
+priv fn follow(m: Member, root: blood.cfg.Cfg, g: blood.cfg.Cfg, held: Map<u32, Vec<u64>>, facts: Facts, from: Vec<Vec<u32>>, before: Vec<bool>) -> Vec<bool> fails { Refused } {
+    let makers = makers_of(g)
+    let after: Vec<bool> = Vec.filled(before.len(), false)
+    let starts: Vec<Vec<bool>> = [after.clone() for _ in g.blocks.rows]
+    starts[blood.Ordinal.index(g.entry)] = before.clone()
+    let seen: Vec<bool> = Vec.filled(g.blocks.rows.len(), false)
+    let work: Vec<blood.cfg.BlockId> = [g.entry]
+    while work.len() > 0 {
+        let b = blood.Ordinal.index(work.try_pop() ?? g.entry)
+        seen[b] = true
+        let has = starts[b].clone()
+        for id in g.blocks.rows[b].ops { step(m, root, g, makers, g.ops.rows[blood.Ordinal.index(id)], held, facts, from, mut has)? }
+        let next = blood.cfg.term_targets(g.blocks.rows[b].term)
+        if next.len() == 0 { let _ = add_all(mut after, has) }
+        for to in next {
+            let news = add_all(mut starts[blood.Ordinal.index(to)], has)
+            if news || !seen[blood.Ordinal.index(to)] { work.push(to) }
+        }
+    }
+    after
+}
+priv fn add_all(mut to: Vec<bool>, more: Vec<bool>) -> bool {
+    let news = false
+    for i in 0..more.len() { if more[i] && !to[i] { to[i] = true; news = true } }
+    news
+}
+
+priv fn step(m: Member, root: blood.cfg.Cfg, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.OpId>>, op: blood.cfg.Op, held: Map<u32, Vec<u64>>, facts: Facts, from: Vec<Vec<u32>>, mut has: Vec<bool>) fails { Refused } {
+    match op {
+        .Read { site, .. } => untouched(m, g, g.uses.rows[blood.Ordinal.index(site)], has)?
+        .Bind { local, site } => {
+            let u = g.uses.rows[blood.Ordinal.index(site)]
+            untouched(m, g, u, has)?
+            has[blood.Ordinal.index(local)] = any_held(has, place_origins(m, g, makers, u.place, FUEL)) || place_from_hook(m, g, makers, facts, u.place, FUEL)
+        }
+        .Fill { dst, src } => {
+            let to = g.places.rows[blood.Ordinal.index(dst)]
+            let .Local { local } = to.root else { return }
+            let l = blood.Ordinal.index(local)
+            let on = any_held(has, origins(m, g, makers, src, FUEL)) || from_hook(m, g, makers, facts, src, FUEL)
+            // A new value for a variable leaves the old one alone, but one lent to this function is written over.
+            if has[l] && (to.steps.len() > 0 || g.locals.rows[l].binder is .Mut) { fail late(m, g, l) }
+            has[l] = on
+        }
+        .Intrinsic { args, .. } => {
+            for a in args { if a is .Site { site } { untouched(m, g, g.uses.rows[blood.Ordinal.index(site)], has)? } }
+            goes_into(m, g, makers, args, mut has)
+        }
+        .Call { callee, args, conventions, .. } => {
+            for a in args { if a is .Site { site } { untouched(m, g, g.uses.rows[blood.Ordinal.index(site)], has)? } }
+            let name = callee_name(m, callee)
+            let to = fact_of(facts, called(m, callee))
+            if callee is .Local { local } { for id in held.lookup(local) ?? [] { has = again(m, root, root.closures.rows[id].body, held, facts, from, has)? } }
+            let react = to.kind is .Helper | .Hook | .Use
+            for i in 0..args.len() {
+                for id in given_closures(g, held, args[i]) {
+                    let c = root.closures.rows[id]
+                    if is_children(m, g, c) {
+                        has = if to.binding is .Some { follow(m, root, c.body, held, facts, from, has)? } else { again(m, root, c.body, held, facts, from, has)? }
+                        continue
+                    }
+                    if runs_now(to, i) { has = again(m, root, c.body, held, facts, from, has)? }
+                    if keeps(to, i) { for l in c.captures { if holds_object(m, g, blood.Ordinal.index(l)) { give_to_react(from, blood.Ordinal.index(l).to_u32(), mut has) } } }
+                }
+                let given = arg_origins(m, g, makers, args[i], FUEL)
+                if to.kind is .Hook && is_lent(g, args[i]) && given.len() > 0 { fail Refused { text: "lends the hook `$name` ${local_name(m, g, given[0].to_u64())} to change, and a hook may only read what it is given; return the new value from it" } }
+                if react { if !is_lent(g, args[i]) { for l in given { give_to_react(from, l, mut has) } }; continue }
+                // A function may change what it takes for itself.
+                if takes(conventions, i) && !(to.binding is .Some) && !(args.any { a => is_lent(g, a) }) {
+                    for l in given { if has[l.to_u64()] { fail late(m, g, l.to_u64()) } }
+                    if args[i] is .Temp { temp } && from_hook(m, g, makers, facts, temp, FUEL) { fail held_already("the result of a hook") }
+                }
+            }
+            if !react { goes_into(m, g, makers, args, mut has) }
+        }
+        _ => ()
+    }
+}
+/// A function that may run more than once also sees what its last run gave away.
+priv fn again(m: Member, root: blood.cfg.Cfg, g: blood.cfg.Cfg, held: Map<u32, Vec<u64>>, facts: Facts, from: Vec<Vec<u32>>, has: Vec<bool>) -> Vec<bool> fails { Refused } {
+    follow(m, root, g, held, facts, from, follow(m, root, g, held, facts, from, has)?)?
+}
+/// What is lent to be changed may take in the other arguments, as `push` does.
+priv fn goes_into(m: Member, g: blood.cfg.Cfg, makers: Vec<Option<blood.cfg.OpId>>, args: Vec<blood.cfg.Arg>, mut has: Vec<bool>) {
+    if !(args.any { a => !is_lent(g, a) && any_held(has, arg_origins(m, g, makers, a, FUEL)) }) { return }
+    for a in args { if is_lent(g, a) { for l in arg_origins(m, g, makers, a, FUEL) { has[l.to_u64()] = true } } }
+}
+priv fn is_lent(g: blood.cfg.Cfg, a: blood.cfg.Arg) -> bool { a is .Site { site } && g.uses.rows[blood.Ordinal.index(site)].how is .Mut }
+priv fn any_held(has: Vec<bool>, from: Vec<u32>) -> bool { from.any { l => has[l.to_u64()] } }
+/// Whether a local holds something that can change: not a number, a function or the `react.Ui`.
+priv fn holds_object(m: Member, g: blood.cfg.Cfg, l: u64) -> bool {
+    let t = g.locals.rows[l].ty
+    !is_value(m, g, t) && !(ty_node(g, t) is .Closure) && !is_named(m, g, t, UI)
+}
+/// React now has the local's value, and with it the value it is a view or a part of.
+priv fn give_to_react(from: Vec<Vec<u32>>, l: u32, mut has: Vec<bool>) {
+    let seen: Vec<u32> = []
+    let work: Vec<u32> = [l]
+    while work.len() > 0 {
+        let at = work.try_pop() ?? l
+        if seen.contains(at) { continue }
+        seen.push(at)
+        has[at.to_u64()] = true
+        for up in from[at.to_u64()] { work.push(up) }
+    }
+}
+priv fn untouched(m: Member, g: blood.cfg.Cfg, u: blood.cfg.UseSite, has: Vec<bool>) fails { Refused } {
+    if u.how is .Mut && g.places.rows[blood.Ordinal.index(u.place)].root is .Local { local } && has[blood.Ordinal.index(local)] { fail late(m, g, blood.Ordinal.index(local)) }
+}
+priv fn local_name(m: Member, g: blood.cfg.Cfg, l: u64) -> str {
+    let name = if g.locals.rows[l].pres_local is .Some(k) { m.locals.get_cloned(k.to_u64()) ?? "" } else { "" }
+    if name.is_empty() { "a value" } else { "`$name`" }
+}
+priv fn late(m: Member, g: blood.cfg.Cfg, l: u64) -> Refused { held_already(local_name(m, g, l)) }
+priv fn held_already(what: str) -> Refused {
+    Refused { text: "may change $what, which React already has and may read again; change it before JSX or a hook gets it, or change a `.clone()`" }
+}

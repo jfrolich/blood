@@ -1,0 +1,363 @@
+/// Turns the blocks that write to a `react.Ui` into JSX. Every place that writes a child becomes
+/// one child of the element, there or not, so a child keeps its position, and with it its state,
+/// whatever its neighbors show. What a block computes on the way moves in front of the element:
+/// a render only computes, so the order of the two makes no difference, except for a variable
+/// that changes, and `hold` keeps those apart.
+namespace blood.js
+
+/// Rewrites every element in a function.
+pub fn to_jsx(mut n: Js, mut vars: Vec<Var>) fails { Refused } {
+    let u = js_uses(n, vars.len())
+    let before: Vec<Js> = []
+    let acted = false
+    draw(mut n, u, mut vars, mut before, mut acted)?
+    if before.len() > 0 { n = at_once(before, n) }
+}
+
+/// Rewrites the elements in `n`. What must run first goes to `before`, unless something in the
+/// same statement has `acted` by then.
+priv fn draw(mut n: Js, u: Uses, mut vars: Vec<Var>, mut before: Vec<Js>, mut acted: bool) fails { Refused } {
+    match n.op {
+        .Seq => {
+            let out: Vec<Js> = []
+            for i in 0..n.kids.len() {
+                let own: Vec<Js> = []
+                let fresh = false
+                draw(mut n.kids[i], u, mut vars, mut own, mut fresh)?
+                out.append_move(own)
+                out.push(std.mem.take(mut n.kids[i]))
+            }
+            n.kids = out
+            return
+        }
+        .If | .For | .ForOf | .Loop | .Block | .Try | .Catch | .Arrow => {
+            let last = n.kids.len() - 1
+            // The parts that are statements; the others are values that run first.
+            let bodies: u64 = match n.op { .If => 1, .Block | .Catch => 0, .Try => 0, _ => last }
+            for i in 0..n.kids.len() {
+                if i >= bodies && !(n.op is .Try && i == 1) { let body = as_seq(std.mem.take(mut n.kids[i])); n.kids[i] = body }
+                // A loop asks its condition again every turn.
+                if i < bodies && n.op is .Loop { draw_inside(mut n.kids[i], u, mut vars)? } else { draw(mut n.kids[i], u, mut vars, mut before, mut acted)? }
+            }
+        }
+        .Cond | .Bin => {
+            let late = n.op is .Cond || n.text == "&&" || n.text == "||"
+            draw(mut n.kids[0], u, mut vars, mut before, mut acted)?
+            for i in 1..n.kids.len() { if late { draw_inside(mut n.kids[i], u, mut vars)? } else { draw(mut n.kids[i], u, mut vars, mut before, mut acted)? } }
+        }
+        .Elem => {
+            let own: Vec<Js> = []
+            draw_element(mut n, u, mut vars, mut own)?
+            if own.len() > 0 { if acted { n = at_once(own, n) } else { before.append_move(own) } }
+        }
+        _ => for i in 0..n.kids.len() { draw(mut n.kids[i], u, mut vars, mut before, mut acted)? }
+    }
+    acted = acted || changes(n)
+}
+/// Rewrites a value that may not run, or runs again: what it needs stays with it.
+priv fn draw_inside(mut n: Js, u: Uses, mut vars: Vec<Var>) fails { Refused } {
+    let own: Vec<Js> = []
+    let acted = false
+    draw(mut n, u, mut vars, mut own, mut acted)?
+    if own.len() > 0 { n = at_once(own, n) }
+}
+/// `(() => { before; return value; })()`.
+priv fn at_once(move before: Vec<Js>, value: Js) -> Js {
+    let body = before
+    body.push(js_node(.Return, [value.clone()]))
+    js_call(js_node(.Arrow, [js_node(.Params, []), js_node(.Seq, body)]), [])
+}
+
+priv fn draw_element(mut n: Js, u: Uses, mut vars: Vec<Var>, mut before: Vec<Js>) fails { Refused } {
+    let old = std.mem.take(mut n.kids)
+    // React wants the key beside the props, which may move to a variable of their own below.
+    if old[1].op is .Obj && old[2].op is .Nothing && (old[1].kids.find { f => f.op is .Field && f.text == "key" && !f.fixed }) is .Some(f) {
+        old[2] = f.kids[0].clone()
+        old[1].kids = [k.clone() for k in old[1].kids if !(k.op is .Field && k.text == "key")]
+    }
+    let out: Vec<Js> = []
+    for k in move old {
+        if k.op is .Kids {
+            let body = as_seq(k.kids[0].clone())
+            leave_at_end(mut body, .Return, 0, vars)
+            children(body.kids, false, false, u, mut vars, mut out, mut before)?
+            continue
+        }
+        let x = k
+        let own: Vec<Js> = []
+        let acted = false
+        draw(mut x, u, mut vars, mut own, mut acted)?
+        run_first(own, u, mut vars, mut out, mut before)
+        out.push(x)
+    }
+    // JSX reads a lower case name as a tag, so a component held in a variable gets another name.
+    if !(out[0].op is .Text | .Nothing | .Def | .Import) && !(out[0].op is .Get && root_var(out[0]) is .Some) {
+        let v = named(mut vars, "Component")
+        before.push(js_set(v, out[0].clone()))
+        out[0] = js_var(v)
+    }
+    n.kids = out
+    // A fragment around one element adds nothing.
+    if n.kids[0].op is .Nothing && n.kids[2].op is .Nothing && n.kids.len() == 4 && n.kids[3].op is .Elem { n = n.kids[3].clone() }
+}
+
+/// Turns the jumps that end a block early into `else`, where they can be.
+priv fn leave_at_end(mut body: Js, op: Op, id: u32, vars: Vec<Var>) {
+    if count_op(body, op) == 0 { return }
+    // No label of the graph is this high.
+    let label = 1000000 + vars.len().to_u32()
+    redirect(mut body, op, id, Js { op: .Break, id: label })
+    let whole = Js { op: .Block, id: label, kids: [body.clone()] }
+    tidy_block(mut whole)
+    body = as_seq(whole)
+}
+
+/// Appends the children a list of statements writes to `out`, and what has to run first to
+/// `before`. `branch` when the statements may not run at all. `trial` when anything that has to run
+/// first makes the result useless: then it stops there, or each `else if` would double the work.
+priv fn children(s: Vec<Js>, branch: bool, trial: bool, u: Uses, mut vars: Vec<Var>, mut out: Vec<Js>, mut before: Vec<Js>) fails { Refused } {
+    let rest = s.clone()
+    let i: u64 = 0
+    while i < rest.len() {
+        if trial && before.len() > 0 { return }
+        let k = rest[i].clone()
+        i += 1
+        if count_op(k, .Put) == 0 {
+            // A name for part of something else is that part, so a branch stays an expression.
+            if branch && k.op is .Set && k.id.to_u64() < u.writes.len() && u.writes[k.id.to_u64()] == 1 && is_path(k.kids[0], u) {
+                for j in i..rest.len() { put_value(mut rest[j], k.id, k.kids[0]) }
+                continue
+            }
+            let own: Vec<Js> = []
+            let acted = false
+            draw(mut k, u, mut vars, mut own, mut acted)?
+            own.push(k)
+            run_first(own, u, mut vars, mut out, mut before)
+            continue
+        }
+        let own: Vec<Js> = []
+        let shown: Vec<Js> = []
+        match k.op {
+            .Seq => { children(k.kids, branch, trial, u, mut vars, mut out, mut before)?; continue }
+            .Put => {
+                let x = k.kids[0].clone()
+                let acted = false
+                draw(mut x, u, mut vars, mut own, mut acted)?
+                if x.op is .ToStr && x.text != "bool" { x = x.kids[0].clone() }
+                if x.op is .Elem && x.kids[0].op is .Nothing && x.kids[2].op is .Nothing { for j in 3..x.kids.len() { shown.push(x.kids[j].clone()) } } else { shown.push(x) }
+            }
+            .If => if !leaves(k) && if_child(k, u, mut vars, mut own)? is .Some(x) { shown.push(x) } else { if !trial { slotted(mut k, .None, u, mut vars, mut shown)? }; own.push(k) }
+            .For | .ForOf => if map_child(k, u, mut vars, mut own)? is .Some(x) { shown.push(x) } else { if !trial { slotted(mut k, .None, u, mut vars, mut shown)? }; own.push(k) }
+            _ => { if !trial { slotted(mut k, .None, u, mut vars, mut shown)? }; own.push(k) }
+        }
+        run_first(own, u, mut vars, mut out, mut before)
+        out.append_move(shown)
+    }
+}
+/// `{cond && yes}` or `{cond ? yes : no}`, unless a side has to run something first.
+priv fn if_child(k: Js, u: Uses, mut vars: Vec<Var>, mut own: Vec<Js>) -> Option<Js> fails { Refused } {
+    let first: Vec<Js> = []
+    let a: Vec<Js> = []
+    let b: Vec<Js> = []
+    children(as_seq(k.kids[1].clone()).kids, true, true, u, mut vars, mut a, mut first)?
+    if first.len() > 0 { return .None }
+    children(as_seq(k.kids[2].clone()).kids, true, true, u, mut vars, mut b, mut first)?
+    if first.len() > 0 { return .None }
+    let cond = k.kids[0].clone()
+    let acted = false
+    draw(mut cond, u, mut vars, mut own, mut acted)?
+    if b.len() == 0 { return .Some(js_named(.Bin, "&&", [cond, together(a)])) }
+    if a.len() == 0 { return .Some(js_named(.Bin, "&&", [js_not(cond), together(b)])) }
+    .Some(js_node(.Cond, [cond, together(a), together(b)]))
+}
+/// `{items.map((item) => child)}`, unless the loop can stop early.
+priv fn map_child(k: Js, u: Uses, mut vars: Vec<Var>, mut own: Vec<Js>) -> Option<Js> fails { Refused } {
+    let last = k.kids.len() - 1
+    let body = as_seq(k.kids[last].clone())
+    leave_at_end(mut body, .Continue, k.id, vars)
+    if leaves(body) || !(k.kids[0].op is .Var) { return .None }
+    // A variable from outside changes in a loop, not in a function given to `map`.
+    if (for v in js_writes(body) { if v.to_u64() < u.writes.len() && u.writes[v.to_u64()] > 1 { break true } } else { false }) { return .None }
+    let items = turns(k)
+    let acted = false
+    draw(mut items, u, mut vars, mut own, mut acted)?
+    let first: Vec<Js> = []
+    let shown: Vec<Js> = []
+    children(body.kids, false, false, u, mut vars, mut shown, mut first)?
+    let item = together(shown)
+    keyed(item)?
+    first.push(js_node(.Return, [item]))
+    .Some(js_named(.Method, "map", [items, js_node(.Arrow, [js_node(.Params, [k.kids[0].clone()]), js_node(.Seq, first)])]))
+}
+/// What a loop goes over, as a list.
+priv fn turns(k: Js) -> Js {
+    if k.op is .ForOf { return if k.text == ITEMS { js_node(.Arr, [js_node(.Spread, [k.kids[1].clone()])]) } else { k.kids[1].clone() } }
+    let end = if k.text == "<=" { js_named(.Bin, "+", [k.kids[2].clone(), js_lit("1")]) } else { k.kids[2].clone() }
+    js_rt("range", [k.kids[1].clone(), end])
+}
+/// Several children as one value.
+priv fn together(kids: Vec<Js>) -> Js {
+    if kids.len() == 0 { return js_lit("null") }
+    if kids.len() == 1 { return kids[0].clone() }
+    let all: Vec<Js> = [js_node(.Nothing, []), js_node(.Nothing, []), js_node(.Nothing, [])]
+    all.append_move(kids.clone())
+    js_node(.Elem, all)
+}
+
+/// Keeps a statement as it is and gives each child it writes a variable, or a place in the
+/// `list` of the loop around it. The variables go to `shown`, in the order of the source.
+priv fn slotted(mut n: Js, list: Option<u32>, u: Uses, mut vars: Vec<Var>, mut shown: Vec<Js>) fails { Refused } {
+    if count_op(n, .Put) == 0 {
+        let own: Vec<Js> = []
+        let acted = false
+        draw(mut n, u, mut vars, mut own, mut acted)?
+        if own.len() > 0 { own.push(n.clone()); n = js_node(.Seq, own) }
+        return
+    }
+    match n.op {
+        .Put => into(mut n, list, .None, u, mut vars, mut shown)?
+        .If => {
+            draw_inside(mut n.kids[0], u, mut vars)?
+            if leaves(n) {
+                slotted(mut n.kids[1], list, u, mut vars, mut shown)?
+                slotted(mut n.kids[2], list, u, mut vars, mut shown)?
+            } else {
+                // Both sides take the same position, as they do in `cond ? yes : no`.
+                let slot = if list is .None { Option.Some(named(mut vars, "content")) } else { Option<u32>.None }
+                into(mut n.kids[1], list, slot, u, mut vars, mut shown)?
+                into(mut n.kids[2], list, slot, u, mut vars, mut shown)?
+            }
+        }
+        .Loop | .For | .ForOf => {
+            let last = n.kids.len() - 1
+            for i in 0..last { draw_inside(mut n.kids[i], u, mut vars)? }
+            if list is .Some { slotted(mut n.kids[last], list, u, mut vars, mut shown)?; return }
+            let all = named(mut vars, "items")
+            shown.push(js_var(all))
+            slotted(mut n.kids[last], .Some(all), u, mut vars, mut shown)?
+            n = js_node(.Seq, [js_set(all, js_node(.Arr, [])), n.clone()])
+        }
+        _ => for i in 0..n.kids.len() { slotted(mut n.kids[i], list, u, mut vars, mut shown)? }
+    }
+}
+/// Runs statements and stores what they show as one child.
+priv fn into(mut n: Js, list: Option<u32>, slot: Option<u32>, u: Uses, mut vars: Vec<Var>, mut shown: Vec<Js>) fails { Refused } {
+    let body: Vec<Js> = []
+    let kids: Vec<Js> = []
+    children(as_seq(n.clone()).kids, true, false, u, mut vars, mut kids, mut body)?
+    if kids.len() > 0 {
+        let x = together(kids)
+        if list is .Some(all) {
+            keyed(x)?
+            body.push(js_node(.Do, [js_named(.Method, "push", [js_var(all), x])]))
+        } else {
+            let v = slot ?? named(mut vars, "content")
+            let name = word_for(x)
+            if vars[v.to_u64()].name == "content" { vars[v.to_u64()].name = name }
+            if !shown.contains(js_var(v)) { shown.push(js_var(v)) }
+            body.push(js_set(v, x))
+        }
+    }
+    n = js_node(.Seq, body)
+}
+
+/// Puts statements in front of the element, after the children written so far that they disturb.
+priv fn run_first(move s: Vec<Js>, u: Uses, mut vars: Vec<Var>, mut out: Vec<Js>, mut before: Vec<Js>) {
+    for k in move s {
+        for x in mut out {
+            if x.op is .Nothing | .Text | .Lit | .Def | .Import || !disturbs(k, x, u) { continue }
+            let v = named(mut vars, word_for(x))
+            before.push(js_set(v, x.clone()))
+            x = js_var(v)
+        }
+        before.push(k)
+    }
+}
+/// Whether running `s` before `x` instead of after it could give `x` another value.
+priv fn disturbs(s: Js, x: Js, u: Uses) -> bool {
+    // A variable this pass made is set in one place.
+    if (for v in js_writes(s) { if v.to_u64() < u.writes.len() && u.writes[v.to_u64()] > 1 && x.mentions(v) > 0 { break true } } else { false }) { return true }
+    mutates(s) && !(is_still(x, u))
+}
+priv fn js_writes(n: Js) -> Vec<u32> {
+    let out: Vec<u32> = if n.op is .Set { [n.id] } else { [] }
+    for k in n.kids { out.append_move(js_writes(k)) }
+    out
+}
+priv fn is_still(x: Js, u: Uses) -> bool {
+    match x.op {
+        .Call | .Method | .Raw => false
+        .Get | .At => x.fixed && x.kids.all { k => is_still(k, u) }
+        .Var => x.id.to_u64() >= u.writes.len() || u.writes[x.id.to_u64()] <= 1
+        .Arrow => true
+        _ => x.kids.all { k => is_still(k, u) }
+    }
+}
+/// Whether running the node may change something a variable holds, or act on something outside.
+pub fn mutates(n: Js) -> bool {
+    match n.op {
+        // A function written here runs later.
+        .Arrow => false
+        .Assign | .Await | .Yield => true
+        .Method => !(n.text == "slice" || n.text == "with" || n.text == "map" || n.text == "filter" || n.text == "show" || n.text == "eq" || n.text == "cmp") || n.kids.any { k => mutates(k) }
+        .Call => !(n.fixed || n.kids[0].op is .Arrow || n.kids[0].op is .Rt && rt_is_pure(n.kids[0].text)) || n.kids.any { k => mutates(k) }
+        .Raw => !n.fixed || n.kids.any { k => mutates(k) }
+        .ForOf => n.text == ITEMS || n.kids.any { k => mutates(k) }
+        _ => n.kids.any { k => mutates(k) }
+    }
+}
+priv fn changes(n: Js) -> bool { n.op is .Set | .Loop | .Try || mutates(n) }
+
+priv fn named(mut vars: Vec<Var>, name: str) -> u32 {
+    vars.push(Var { name: name.clone(), kind: .User })
+    (vars.len() - 1).to_u32()
+}
+/// A name for a variable that holds the element: its tag or component.
+priv fn word_for(x: Js) -> str {
+    if x.op is .Bin { return word_for(x.kids[1]) }
+    if !(x.op is .Elem) { return "content" }
+    let kind = x.kids[0]
+    let word: str = match kind.op {
+        .Text => kind.text.clone()
+        .Def => kind.text[last_dot(kind.text)..kind.text.len()].clone()
+        .Import => { let parts = kind.text.split("\n"); let name = parts[1][last_dot(parts[1])..parts[1].len()].clone(); if name == "default" { "content" } else { name } }
+        _ => "content"
+    }
+    "${word[0..1].clone().ascii_lower_str()}${word[1..word.len()]}"
+}
+/// A variable or a part of one that stays the same: reading it again gives the same value.
+priv fn is_path(x: Js, u: Uses) -> bool {
+    match x.op {
+        .Var => x.id.to_u64() < u.writes.len() && u.writes[x.id.to_u64()] <= 1
+        .Get => x.fixed && is_path(x.kids[0], u)
+        .At => x.fixed && x.text != "checked" && x.kids[1].op is .Lit && is_path(x.kids[0], u)
+        _ => false
+    }
+}
+priv fn put_value(mut n: Js, id: u32, x: Js) {
+    if n.op is .Var && n.id == id { n = x.clone(); return }
+    for k in mut n.kids { put_value(mut k, id, x) }
+}
+priv fn count_op(n: Js, op: Op) -> u64 {
+    let total: u64 = if n.op == op { 1 } else { 0 }
+    if n.op is .Arrow | .Kids { return total }
+    for k in n.kids { total += count_op(k, op) }
+    total
+}
+/// Whether statements hold a jump, or a loop or a `try`, which no expression can hold.
+priv fn leaves(n: Js) -> bool { count_op(n, .Break) + count_op(n, .Continue) + count_op(n, .Throw) + count_op(n, .Loop) + count_op(n, .Block) + count_op(n, .Try) + count_op(n, .Return) > 0 }
+
+/// React tells the turns of a loop apart by key, and only the author knows which value that is.
+priv fn keyed(x: Js) fails { Refused } {
+    match x.op {
+        .Cond => { keyed(x.kids[1])?; keyed(x.kids[2])? }
+        .Bin => keyed(x.kids[1])?
+        .Elem => {
+            if x.kids[0].op is .Nothing { fail Refused { text: "shows several elements in each turn of a loop; put them in one element with a `key`" } }
+            let props = x.kids[1]
+            let has = !(x.kids[2].op is .Nothing) || (x.fixed && !(props.op is .Obj | .Nothing))
+            if !has { fail Refused { text: "shows an element in a loop without a `key`" } }
+        }
+        _ => ()
+    }
+}

@@ -1,0 +1,107 @@
+/// `blood-bindings.ts`: a type for each binding the program uses that only holds when the library's
+/// own TypeScript type fits the Blood signature. Nothing imports the file and it has no code; `tsc`
+/// reports a binding that promises what the library doesn't.
+namespace blood.js
+
+/// The file, or nothing when no binding names a module.
+priv fn write_checks(w: Whole) -> Option<File> {
+    let d = Types { w, loose: true }
+    let from: Vec<str> = []
+    let body: str = ""
+    let n: u64 = 0
+    for m in w.members.values_view() {
+        let .Some(b) = fact_of(w.facts, m.name).binding else { continue }
+        if !(b.mark is .Import | .Construct | .Value | .Component) || b.texts.len() < 2 { continue }
+        let blood.SigNode.Fn { params, ret, .. } = m.sig.node else { continue }
+        // A module of the project itself has no types to compare with.
+        if b.texts[0].starts_with(".") || b.texts[0].starts_with("/") { continue }
+        let k = for i in 0..from.len() { if from[i] == b.texts[0] { break i } } else { from.push(b.texts[0].clone()); from.len() - 1 }
+        let given = "typeof m$k${if b.texts[1] == "*" { "" } else { ".${b.texts[1]}" }}"
+        let p = Place { m, types: m.sig.types, at: m.own, ns: "" }
+        let generics = ts_generics(m.sig.generics.len())
+        let note = "\n/** `${m.name}`, ${m.path}:${m.line} */\n"
+        if b.mark is .Component {
+            let props: Vec<str> = []
+            let own: Vec<str> = []
+            for q in params {
+                match m.sig.types.nodes[blood.Ordinal.index(q.ty)] {
+                    .Named { slot, .. } => {
+                        let name = row_label(m, m.row(slot)) ?? ""
+                        if name == UI { continue }
+                        let text = ts_type(mut d, p, q.ty)
+                        if name == "react.Element" { props.push("{ children: $text }"); continue }
+                        if name != "react.Attrs" && name != "react.SvgAttrs" { own.push(text.clone()) }
+                        props.push(text)
+                    }
+                    _ => props.push("{ children: React.ReactNode }")
+                }
+            }
+            let whole = if props.len() == 0 { "{}" } else { std.text.join([ts_group(t) for t in props], " & ") }
+            body.push("${note}export type Check$n$generics = Fits<((props: $whole) => any) | (new (props: $whole) => any), $given>;\n")
+            n += 1
+            // A prop the library doesn't have fits it all the same.
+            for t in own { body.push("export type Check$n$generics = Fits<React.Key | keyof React.ComponentProps<$given>, Exclude<keyof ${ts_group(t)}, \"key\">>;\n"); n += 1 }
+            continue
+        }
+        let takes: Vec<str> = []
+        for i in 0..params.len() { takes.push("${"abcdefgh"[i % 8..i % 8 + 1]}${if i < 8 { "" } else { "$i" }}: ${ts_type(mut d, p, params[i].ty)}") }
+        d.out = true
+        let gives = ts_type(mut d, p, ret)
+        d.out = false
+        if b.waits { gives = "${ts_group(gives)} | PromiseLike<$gives>" }
+        // What it yields is between the library and whoever runs the generator.
+        if b.yields { gives = "unknown" }
+        let wanted = match b.mark { .Value => gives, .Construct => "new $generics(${std.text.join(takes, ", ")}) => $gives", _ => "$generics(${std.text.join(takes, ", ")}) => $gives" }
+        body.push("${note}export type Check$n${if b.mark is .Value { generics } else { "" }} = Fits<$wanted, $given>;\n")
+        n += 1
+    }
+    if n == 0 { return .None }
+    let head: str = """
+// Written by `blood build --emit js`: whether each library is what its Blood binding says.
+// No program loads this file. Check it with `tsc --noEmit`.
+
+"""
+    for i in 0..from.len() { head.push("import type * as m$i from ${quoted(from[i])};\n") }
+    if body.contains("React.") { head.push("import type * as React from \"react\";\n") }
+    if body.contains("$$.") { head.push("import type * as $$ from \"./blood-runtime.js\";\n") }
+    head.push("\ntype Fits<Blood, Library extends Blood> = Library;\n")
+    .Some(File { path: "blood-bindings.ts", text: "$head$body" })
+}
+
+/// A type of the project written out in place, since what a library gives may have `null` where
+/// Blood has `None`. `None` for one inside itself.
+priv fn written_out(mut d: Types, m: Member, row: u32, name: str, args: Vec<str>) -> str {
+    if d.open.contains(name) { return "any" }
+    d.open.push(name.clone())
+    let sig = m.env.sig_view(row.to_u64())
+    let p = Place { m, types: sig.types, at: .Some(row), ns: "" }
+    let text: str = match sig.node {
+        .Struct { fields, .. } if fields.len() == 1 && fields[0].name == "raw" && fields[0].private => "any"
+        .Struct { fields, .. } => "{ ${std.text.join([ts_field(mut d, p, sig, f, struct_field(d.w, name, f.name)) for f in fields if !(f.name == "raw" && f.private)], "; ")} }"
+        .Enum => ts_union(mut d, p, sig, name)
+        .Refined { base, .. } => ts_type(mut d, p, base)
+        _ => "any"
+    }
+    let _ = d.open.try_pop()
+    // The letters are the type's own parameters.
+    for i in 0..args.len() { text = replace_word(text, ts_letter(i), args[i]) }
+    text
+}
+priv fn in_word(s: str, at: u64) -> bool {
+    if at >= s.len() { return false }
+    let c = s.byte(at)
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+}
+/// `s` with one word replaced where it stands by itself.
+priv fn replace_word(s: str, word: str, by: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i..s.len()].starts_with(word) && !(i > 0 && in_word(s, i - 1)) && !in_word(s, i + word.len()) { out.push(by); i += word.len(); continue }
+        let end = i + 1
+        while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+        out.push(s[i..end])
+        i = end
+    }
+    out
+}

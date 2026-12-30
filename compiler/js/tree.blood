@@ -1,0 +1,332 @@
+/// The JavaScript the backend builds before it prints: one node type for expressions and
+/// statements, so every pass walks it the same way.
+namespace blood.js
+
+/// What a node is. `id` is a variable, or the label of a `Loop`, `For`, `ForOf` or `Block`.
+@derive(Eq, Copy, Default, std.EnumTag)
+pub enum Op {
+    @std.Default(default) Nothing
+    // Expressions.
+    /// A literal in JavaScript's own spelling.
+    Lit
+    /// A string literal's contents.
+    Text
+    Var
+    /// A definition of the project, by its declared name.
+    Def
+    /// An export of the runtime module.
+    Rt
+    /// An export of an npm module: `text` is the module, a newline, the name.
+    Import
+    Call
+    Method
+    /// A property read. `fixed` when nothing can change it while the reader runs. On a `Call` or
+    /// a `Raw`, `fixed` means it is lent nothing it could change.
+    Get
+    /// An indexed read; `text` is "checked" when the index may be out of range.
+    At
+    Un
+    Bin
+    Cond
+    /// Text joined end to end.
+    Concat
+    /// A scalar as text.
+    ToStr
+    Obj
+    /// A property of an `Obj`; `text` is its name and `fixed` marks a declared default.
+    Field
+    Spread
+    /// `text` is `READS` for what an effect depends on.
+    Arr
+    /// Parameters, then a `Seq` body.
+    Arrow
+    Params
+    /// JavaScript source with `#n` for each operand. `id` is 1 for a call to a hook.
+    Raw
+    /// An element: component or tag, props, key, then its children.
+    Elem
+    /// `await`.
+    Await
+    /// `yield`, or `yield*` when `text` is "*".
+    Yield
+    /// Children written by a block that received the builder variable `id`.
+    Kids
+    // Statements.
+    Seq
+    Set
+    Let
+    Const
+    Do
+    /// A property, element or whole-variable write: place, value.
+    Assign
+    If
+    /// `const [a, b] = value`: an `Arr` of variables, then the value.
+    Unpack
+    /// A condition, then a body: `while (kids[0]) kids[1]`.
+    Loop
+    /// `for (let id = kids[1]; id < kids[2]; id++) kids[3]`, with the variable first.
+    For
+    ForOf
+    Block
+    Break
+    Continue
+    Return
+    Throw
+    /// Body, then a `Catch`.
+    Try
+    /// `id` is the caught exception.
+    Catch
+    /// Appends a child to the builder variable `id`.
+    Put
+}
+
+pub const READS: str = "reads"
+/// The `text` of a call to a hook, whose result React may give again on the next render; `new` on
+/// a call that constructs.
+pub const HOOK: str = "hook"
+/// A call that makes a layer: the runtime gives the same object for the same arguments. A bit of `id` is
+/// set for each argument that is a `let` of the layer.
+pub const LAYER: str = "layer"
+/// The `id` of a call of the runtime that can stop the program for some arguments, and not for these.
+pub const NEVER_STOPS: u32 = 1
+/// An `Arrow` that gives a promise even when it waits for nothing.
+pub const ASYNC: str = "async"
+/// A `function*`.
+pub const GENERATOR: str = "*"
+/// The `text` of a `ForOf` over something that is no list: going on to the next item runs its code.
+pub const ITEMS: str = "items"
+
+/// `at` is where the source says it, or 0; two nodes from different places can be equal.
+@derive(Default)
+pub struct Js { op: Op, text: str = "", id: u32 = 0, fixed: bool = false, kids: Vec<Js> = [], at: u64 = 0 }
+impl Eq for Js { fn eq(a: Self, b: Self) -> bool { a.op == b.op && a.id == b.id && a.fixed == b.fixed && a.text == b.text && a.kids == b.kids } }
+
+/// Gives `n` and what it is made of a place, where they have none. A function's body has its own.
+pub fn put_place(mut n: Js, at: u64) {
+    if at == 0 || n.at != 0 { return }
+    n.at = at
+    if n.op is .Arrow { return }
+    for k in mut n.kids { put_place(mut k, at) }
+}
+/// Where a statement starts: at its own place, or at the first one in it.
+pub fn Js.place(n: Js) -> u64 {
+    if n.at != 0 || n.op is .Arrow { return n.at }
+    for k in n.kids { let at = k.place(); if at != 0 { break at } } else { 0 }
+}
+
+pub fn js_lit(text: str) -> Js { Js { op: .Lit, text: text.clone() } }
+pub fn js_text(text: str) -> Js { Js { op: .Text, text: text.clone() } }
+pub fn js_var(id: u32) -> Js { Js { op: .Var, id } }
+pub fn js_node(op: Op, move kids: Vec<Js>) -> Js { Js { op, kids } }
+pub fn js_named(op: Op, text: str, move kids: Vec<Js>) -> Js { Js { op, text: text.clone(), kids } }
+pub fn js_call(move callee: Js, move args: Vec<Js>) -> Js {
+    let kids: Vec<Js> = [callee]
+    kids.append_move(move args)
+    Js { op: .Call, kids }
+}
+pub fn js_rt(name: str, move args: Vec<Js>) -> Js { js_call(js_named(.Rt, name, []), move args) }
+pub fn js_set(id: u32, move value: Js) -> Js { Js { op: .Set, id, kids: [value] } }
+pub fn js_not(move x: Js) -> Js {
+    if x.op is .Un && x.text == "!" { return std.mem.take(mut x.kids[0]) }
+    if x.op is .Lit && x.text == "true" { return js_lit("false") }
+    if x.op is .Lit && x.text == "false" { return js_lit("true") }
+    if x.op is .Bin && (x.text == "===" || x.text == "!==" || x.text == "==" || x.text == "!=") {
+        x.text = match x.text { t if t == "===" => "!==", t if t == "!==" => "===", t if t == "==" => "!=", _ => "==" }
+        return x
+    }
+    // The opposite of each part, when that takes no more `!` than one around it all.
+    if x.is_logic() && nots(x, true) <= nots(x, false) + 1 {
+        x.text = if x.text == "&&" { "||" } else { "&&" }
+        x.kids = [js_not(k.clone()) for k in x.kids]
+        return x
+    }
+    js_named(.Un, "!", [x])
+}
+priv fn Js.is_logic(x: Js) -> bool { x.op is .Bin && (x.text == "&&" || x.text == "||") }
+/// How many parts of a condition have a `!`, or would if each became its `opposite`.
+priv fn nots(x: Js, opposite: bool) -> u32 {
+    if x.is_logic() { return nots(x.kids[0], opposite) + nots(x.kids[1], opposite) }
+    if x.op is .Un && x.text == "!" { return if opposite { 0 } else { 1 } }
+    let equal = x.op is .Bin && (x.text == "===" || x.text == "!==" || x.text == "==" || x.text == "!=")
+    if opposite && !equal { 1 } else { 0 }
+}
+
+pub fn Js.is_lit(n: Js, text: str) -> bool { n.op is .Lit && n.text == text }
+/// Whether control never reaches the statement after `n`.
+pub fn Js.jumps(n: Js) -> bool {
+    match n.op {
+        .Break | .Continue | .Return | .Throw => true
+        .Seq => n.kids.len() > 0 && n.kids[n.kids.len() - 1].jumps()
+        .If => n.kids[1].jumps() && n.kids[2].jumps()
+        .Try => n.kids[0].jumps() && n.kids[1].kids[0].jumps()
+        // A loop only a `return` ends.
+        .Loop => n.kids[0].is_lit("true") && count_jumps(n.kids[1], .Break, n.id) == 0
+        _ => false
+    }
+}
+/// Whether the function that runs `n` waits in it.
+pub fn Js.waits(n: Js) -> bool { n.op is .Await || !(n.op is .Arrow) && (n.kids.any { k => k.waits() }) }
+/// Whether it yields to whoever runs it.
+pub fn Js.yields(n: Js) -> bool { n.op is .Yield || !(n.op is .Arrow) && (n.kids.any { k => k.yields() }) }
+pub fn Js.size(n: Js) -> u64 {
+    let total: u64 = 1
+    for k in n.kids { total += k.size() }
+    total
+}
+/// How many times `id` is read, written or lent in `n`.
+pub fn Js.mentions(n: Js, id: u32) -> u64 {
+    let total: u64 = if n.id == id && (n.op is .Var || n.op is .Set || n.op is .Let || n.op is .Const) { 1 } else { 0 }
+    for k in n.kids { total += k.mentions(id) }
+    total
+}
+/// Whether `id` is read, written or lent in `n`.
+pub fn Js.names(n: Js, id: u32) -> bool {
+    n.id == id && n.op is .Var | .Set | .Let | .Const || n.kids.any { k => k.names(id) }
+}
+/// A number that changes when the node does, but not when only its places do.
+pub fn Js.print_of(n: Js) -> u64 {
+    let h = std.hash.mix64(n.op.tag().wrapping_mul(0x1_0000_0001) ^ (n.id.to_u64() << 8) ^ (if n.fixed { 1 << 7 } else { 0 }) ^ (n.kids.len() << 40))
+    if n.text.len() > 0 { h = std.hash.mix64(h ^ std.hash.wyhash(n.text, 1)) }
+    for k in n.kids { h = std.hash.mix64(h.wrapping_mul(31).wrapping_add(k.print_of())) }
+    h
+}
+
+/// What evaluating a node does, as far as reordering cares.
+pub struct Effects {
+    /// Calls or writes something other than a local variable.
+    acts: bool
+    /// Reads something other than a local variable or a fixed property.
+    looks: bool
+    /// Leaves by a jump.
+    leaves: bool
+    /// May stop the program: an integer that overflows, an index past the end.
+    stops: bool
+    /// Marks a value as shared, or asks whether it is.
+    marks: bool
+    asks: bool
+    reads: Vec<u32>
+    writes: Vec<u32>
+}
+
+/// Facts about every variable of one definition.
+pub struct Uses {
+    reads: Vec<u32>
+    writes: Vec<u32>
+    /// Written more than once, by a function nested in the one that has it: a call can change it.
+    shared: Vec<bool>
+    /// The function each variable is first named in, and whether another one names it too.
+    priv home: Vec<u32>
+    priv spread: Vec<bool>
+    priv nested: Vec<bool>
+    priv functions: u32
+}
+
+pub fn js_uses(n: Js, vars: u64) -> Uses {
+    let u = Uses { reads: Vec.filled(vars, 0), writes: Vec.filled(vars, 0), shared: [], home: Vec.filled(vars, 0), spread: Vec.filled(vars, false), nested: Vec.filled(vars, false), functions: 1 }
+    uses_into(n, 1, mut u)
+    u.shared = [u.spread[i] && u.nested[i] && u.writes[i] > 1 for i in 0..vars]
+    u
+}
+priv fn named_in(id: u32, within: u32, mut u: Uses) {
+    let i = id.to_u64()
+    if u.home[i] == 0 { u.home[i] = within } else if u.home[i] != within { u.spread[i] = true }
+}
+priv fn uses_into(n: Js, within: u32, mut u: Uses) {
+    let i = n.id.to_u64()
+    if n.op is .Var | .Set { named_in(n.id, within, mut u) }
+    if n.op is .Arrow {
+        u.functions += 1
+        let own = u.functions
+        for k in n.kids { uses_into(k, own, mut u) }
+        return
+    }
+    match n.op {
+        .Var => u.reads[i] += 1
+        .Set => { u.writes[i] += 1; if within > 1 { u.nested[i] = true } }
+        .Catch => u.writes[i] += 1
+        // These name the variables they make.
+        .Params => { for k in n.kids { named_in(k.id, within, mut u); u.writes[k.id.to_u64()] += 1 }; return }
+        .For | .ForOf | .Unpack => { names_into(n.kids[0], mut u); for k in 1..n.kids.len() { uses_into(n.kids[k], within, mut u) }; return }
+        _ => ()
+    }
+    for k in n.kids { uses_into(k, within, mut u) }
+}
+
+priv fn names_into(n: Js, mut u: Uses) {
+    if n.op is .Var { u.writes[n.id.to_u64()] += 1 }
+    for k in n.kids { names_into(k, mut u) }
+}
+
+pub fn js_effects(n: Js, u: Uses) -> Effects {
+    let e = Effects { acts: false, looks: false, leaves: false, stops: false, marks: false, asks: false, reads: [], writes: [] }
+    effects_into(n, u, mut e)
+    e
+}
+priv fn effects_into(n: Js, u: Uses, mut e: Effects) {
+    match n.op {
+        // Making a function runs nothing, but it holds the variables it reads.
+        .Arrow => { captures_into(n, u, mut e); return }
+        .Var => {
+            if u.writes[n.id.to_u64()] > 1 { e.reads.push(n.id) }
+            if u.shared[n.id.to_u64()] { e.looks = true }
+        }
+        .Set => { e.writes.push(n.id); if u.shared[n.id.to_u64()] { e.acts = true } }
+        .Call => if !(n.kids[0].op is .Rt) { e.acts = true } else {
+            if rt_stops(n) { e.stops = true }
+            match n.kids[0].text {
+                // These copy or mark, and what they give reads the same as before.
+                "own" | "mine" => { e.looks = true; e.asks = true }
+                "out" | "held" => { e.looks = true; e.asks = true; e.marks = true }
+                "clone" | "share" => { if !n.fixed { e.looks = true }; e.marks = true }
+                name => if !rt_is_pure(name) { e.acts = true } else if !n.fixed && rt_looks(name) { e.looks = true }
+            }
+        }
+        .Method | .Assign | .Raw | .Put | .Try | .Await | .Yield => e.acts = true
+        .ForOf => if n.text == ITEMS { e.acts = true }
+        .Get | .At => {
+            if !n.fixed { e.looks = true }
+            if n.text == "checked" && n.op is .At { e.stops = true }
+        }
+        .Break | .Continue | .Return | .Throw => e.leaves = true
+        _ => ()
+    }
+    for k in n.kids { effects_into(k, u, mut e) }
+}
+priv fn captures_into(n: Js, u: Uses, mut e: Effects) {
+    if n.op is .Var && u.writes[n.id.to_u64()] > 1 { e.reads.push(n.id) }
+    for k in n.kids { captures_into(k, u, mut e) }
+}
+/// Runtime helpers that only compute; the rest change an argument.
+priv fn rt_is_pure(name: str) -> bool {
+    !(name == "live" || name == "fork" || name == "by" || name == "replace" || name == "exchange" || name == "fetchAnd" || name == "detach" || name == "takeOut" || name == "assign" || name == "pop" || name == "swap" || name == "truncate" || name == "setAt" || name == "own" || name == "mine" || name == "trap" || name == "check" || name.starts_with("store") || name == "grow" || name == "copyItems" || name == "tryPush" || name == "zero" || name == "sha256Blocks")
+}
+/// Helpers that read items something else can change.
+priv fn rt_looks(name: str) -> bool { name.starts_with("load") || name == "part" || name == "eqItems" || name == "cmpItems" || name == "crc32" || name == "decoded" }
+
+/// Calls of the runtime that stop the program for some arguments.
+priv fn rt_stops(n: Js) -> bool {
+    if n.id == NEVER_STOPS { return false }
+    match n.kids[0].text {
+        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => true
+        "add" | "sub" | "mul" | "div" | "rem" | "divide" | "dividei8" | "dividei16" | "dividei32" | "remainder" => true
+        "at" | "take" | "part" | "window" | "sliceText" | "byteAt" | "load" | "loadSlice" | "loadLanes" | "align" | "lanes" => true
+        "own" | "out" => n.kids[2].op != .Text
+        "shift" => n.kids[3].is_lit("true")
+        _ => false
+    }
+}
+
+/// Whether `a` can run after `b` instead of before it.
+pub fn Effects.commutes(a: Effects, b: Effects) -> bool {
+    if (a.acts && (b.acts || b.looks || b.leaves)) || (b.acts && a.looks) { return false }
+    // A program stops at the same place, for the same reason, with the same behind it.
+    if (a.stops && (b.acts || b.leaves || b.stops)) || (b.stops && a.acts) { return false }
+    if (a.marks && b.asks) || (a.asks && b.marks) { return false }
+    for w in a.writes { if b.reads.contains(w) || b.writes.contains(w) { return false } }
+    for w in b.writes { if a.reads.contains(w) { return false } }
+    true
+}
+/// Whether nobody can tell that it ran, when nothing uses what it gives.
+pub fn Effects.is_idle(e: Effects) -> bool { !e.acts && !e.stops }
+/// Whether the value is the same whenever it is read.
+pub fn Effects.is_stable(e: Effects) -> bool { !e.acts && !e.looks && !e.stops && !e.asks && e.reads.len() == 0 && e.writes.len() == 0 }

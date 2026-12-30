@@ -1,0 +1,324 @@
+/// What a function cleans up when the task it is in is stopped. The checker writes the action of a
+/// `defer` out on every way it knows to leave a block, and a stop is one more way, which only
+/// JavaScript has: an exception out of the `await` the function is in. So an `await` under a
+/// `defer` gets a `catch` that runs the action, printed from one of the copies the graph has.
+namespace blood.js
+
+@derive(Copy, Eq)
+pub enum CleanupKind { Defer, Errdefer, Provide, Scope }
+
+/// A part of the source with something to run at its end, by the numbers of its expressions.
+pub struct Cleanup {
+    kind: CleanupKind
+    root: u32
+    /// What runs at the end. A `provide` and a `scope` write that under their own number.
+    action: Set<u32>
+    /// What it runs after, without the functions written there: each is a graph of its own.
+    body: Set<u32>
+    /// What a `provide` evaluates before its body, itself included.
+    opening: Set<u32> = Set.new()
+}
+priv fn Cleanup.size(x: Cleanup) -> u64 { x.action.len() + x.body.len() + x.opening.len() }
+
+/// Every one in a definition, from its expressions.
+pub fn cleanups_of(exprs: Vec<std.meta.ExprNode>) -> Vec<Cleanup> {
+    let out: Vec<Cleanup> = []
+    for i in 0..exprs.len() {
+        let root = i.to_u32()
+        match exprs[i] {
+            .Defer { action, body } => out.push(Cleanup { kind: .Defer, root, action: parts_of(exprs, action.id), body: parts_of(exprs, body.id) })
+            .Errdefer { action, body } => out.push(Cleanup { kind: .Errdefer, root, action: parts_of(exprs, action.id), body: parts_of(exprs, body.id) })
+            .Scope { body, .. } => out.push(Cleanup { kind: .Scope, root, action: just(root), body: parts_of(exprs, body.id) })
+            .ProvideItems { body, .. } => {
+                let inside = parts_of(exprs, body.id)
+                let opening = parts_of(exprs, i)
+                opening.retain { x => !inside.contains(x) }
+                out.push(Cleanup { kind: .Provide, root, action: just(root), body: inside, opening })
+            }
+            _ => ()
+        }
+    }
+    out
+}
+priv fn just(x: u32) -> Set<u32> { let out = Set.new<u32>(); let _ = out.insert(x); out }
+/// An expression and all below it that run in the same function.
+priv fn parts_of(exprs: Vec<std.meta.ExprNode>, from: u64) -> Set<u32> {
+    let out = Set.new<u32>()
+    let work: Vec<u32> = [from.to_u32()]
+    while work.try_pop() is .Some(x) {
+        if x.to_u64() >= exprs.len() || !out.insert(x) { continue }
+        match exprs[x.to_u64()] {
+            .Closure | .All | .Race | .Fork => ()
+            .WithTimeout { duration, .. } => work.push(duration.id.to_u32())
+            node => work.append_move(blood.Walk.children(node))
+        }
+    }
+    out
+}
+
+/// One copy of an action in a graph, between the checker's two marks around it.
+priv struct Region {
+    from: At
+    /// Where it ends: at each of the marks that close it.
+    ends: Vec<At> = []
+    spans: Vec<u32> = []
+    /// Which of the member's cleanups it is; `None` for one the checker made for itself.
+    owner: Option<u64> = .None
+    /// The copy that runs right after it.
+    next: Option<u64> = .None
+}
+/// The copies in one graph.
+pub struct Ways {
+    regions: Vec<Region>
+    /// The ops in one of them, and which.
+    masked: Map<u64, u64>
+    /// The marks that end a copy that waits. The function asks there whether it was stopped.
+    ends: Map<u64, u64>
+    /// For each op that can fail, the copy its failure enters first.
+    failing: Map<u64, Option<u64>>
+    /// The graph again, with a block of its own for the start of each copy, in the order of
+    /// `regions` from `first` on, and one empty block that all of them end in.
+    cut: blood.cfg.Cfg
+    first: u64
+}
+
+/// Whether an op is a mark: `true` for the one before an action.
+priv fn mark_of(op: blood.cfg.Op) -> Option<bool> {
+    let .Intrinsic { row, .. } = op else { return .None }
+    match blood.Name.name(row) { "unwind_begin" => .Some(true), "unwind_end" => .Some(false), _ => .None }
+}
+/// Whether a graph, or a function written in it, has something to run at the end of a part.
+pub fn cleans_up(g: blood.cfg.Cfg) -> bool { g.ops.rows.any { op => mark_of(op).is_some() } || g.closures.rows.any { c => cleans_up(c.body) } }
+/// Takes the marks out, except those in `kept`.
+priv fn drop_marks(mut g: blood.cfg.Cfg, kept: Map<u64, u64>) {
+    for b in 0..g.blocks.rows.len() {
+        let ops = [id for id in g.blocks.rows[b].ops if mark_of(g.ops.rows[blood.Ordinal.index(id)]) is .None || kept.contains(blood.Ordinal.index(id))]
+        if ops.len() < g.blocks.rows[b].ops.len() { set_ops(mut g, b, ops) }
+    }
+}
+
+/// Finds the copies in a graph, and takes the marks out of it.
+priv fn find_ways(c: Low, m: Member, mut g: blood.cfg.Cfg) -> Ways {
+    let regions: Vec<Region> = []
+    let masked = Map.new<u64, u64>()
+    let begins = Map.new<u64, u64>()
+    let seen: Vec<bool> = Vec.filled(g.blocks.rows.len(), false)
+    let work: Vec<(u64, u64, u64)> = [(blood.Ordinal.index(g.entry), 0, 0)]
+    while work.try_pop() is .Some((b, inside, was)) {
+        let (depth, at) = (inside, was)
+        if seen[b] { continue }
+        seen[b] = true
+        let ops = g.blocks.rows[b].ops.clone()
+        for k in 0..ops.len() {
+            let i = blood.Ordinal.index(ops[k])
+            match mark_of(g.ops.rows[i]) {
+                .Some(true) => {
+                    if depth == 0 { at = regions.len(); begins.insert(i, at); regions.push(Region { from: At { block: b, k, op: i } }) }
+                    depth += 1
+                }
+                .Some(false) => {
+                    depth = depth.saturating_sub(1)
+                    if depth == 0 { regions[at].ends.push(At { block: b, k, op: i }) }
+                }
+                .None => {
+                    if depth > 0 { masked.insert(i, at) }
+                    if depth == 1 && g.op_span(ops[k]) is .Some(e) { regions[at].spans.push(e) }
+                }
+            }
+        }
+        for to in blood.cfg.term_targets(g.blocks.rows[b].term) { work.push((blood.Ordinal.index(to), depth, at)) }
+    }
+    let failing = Map.new<u64, Option<u64>>()
+    for block in g.blocks.rows {
+        let .Fallible { failures, .. } = block.term else { continue }
+        if block.ops.len() > 0 && failures.len() > 0 { failing.insert(blood.Ordinal.index(block.ops[block.ops.len() - 1]), region_after(g, begins, blood.Ordinal.index(failures[0].to), 0)) }
+    }
+    let waits: Vec<bool> = Vec.filled(regions.len(), false)
+    if c.signal is .Some { for i in masked.keys_view() { if masked.lookup(i) is .Some(r) && !waits[r] { waits[r] = op_waits(c, m, g, i) } } }
+    let ends = Map.new<u64, u64>()
+    for r in 0..regions.len() {
+        regions[r].owner = owner_of(m.cleanups, regions[r].spans)
+        for e in regions[r].ends { if region_after(g, begins, e.block, e.k + 1) is .Some(x) { regions[r].next = .Some(x); break } }
+        if !waits[r] { continue }
+        for e in regions[r].ends { if !leaves_after(g, masked, e) { ends.insert(e.op, r) } }
+    }
+    let cut = g.clone()
+    let first = g.blocks.rows.len()
+    let end: blood.cfg.BlockId = blood.Ordinal.of(first + regions.len())
+    for r in regions {
+        let from = g.blocks.rows[r.from.block].clone()
+        let own = blood.cfg.Block { ops: [], term: from.term, loop_head: .None, term_span: from.term_span }
+        let last = from.ops.len()
+        for e in r.ends {
+            if e.block == r.from.block && e.k > r.from.k { last = e.k; own.term = .Goto { to: end } } else { stop_at(mut cut, e, .Goto { to: end }) }
+        }
+        own.ops = [from.ops[k] for k in r.from.k + 1..last]
+        let _ = blood.push_id(mut cut.blocks, own)
+    }
+    let _ = blood.push_id(mut cut.blocks, blood.cfg.Block { ops: [], term: .Interrupt, loop_head: .None })
+    drop_marks(mut cut, Map.new())
+    drop_marks(mut g, ends)
+    Ways { regions, masked, ends, failing, cut, first }
+}
+/// Whether nothing but cleanups runs between the end of a copy and the end of the function. That is
+/// left already then, and what called it asks whether the task was stopped.
+priv fn leaves_after(g: blood.cfg.Cfg, masked: Map<u64, u64>, from: At) -> bool {
+    for b in nearest(g, [from.block]) {
+        let start = if b == from.block { from.k } else { 0 }
+        for k in start..g.blocks.rows[b].ops.len() {
+            let i = blood.Ordinal.index(g.blocks.rows[b].ops[k])
+            if !masked.contains(i) && mark_of(g.ops.rows[i]) is .None && !(g.ops.rows[i] is .Read | .Fill | .ScopeEnd) { return false }
+        }
+    }
+    true
+}
+/// The smallest cleanup whose action has all these expressions.
+priv fn owner_of(all: Vec<Cleanup>, spans: Vec<u32>) -> Option<u64> {
+    if spans.len() == 0 { return .None }
+    let best: Option<u64> = .None
+    for i in 0..all.len() {
+        if best is .Some(b) && all[b].action.len() <= all[i].action.len() { continue }
+        if (spans.all { e => all[i].action.contains(e) }) { best = .Some(i) }
+    }
+    best
+}
+/// The copy control enters next from op `k` of block `b`, when nothing runs before it.
+priv fn region_after(g: blood.cfg.Cfg, begins: Map<u64, u64>, b: u64, k: u64) -> Option<u64> {
+    let (at, from) = (b, k)
+    for _ in 0..g.blocks.rows.len() {
+        for j in from..g.blocks.rows[at].ops.len() {
+            let i = blood.Ordinal.index(g.blocks.rows[at].ops[j])
+            if begins.lookup(i) is .Some(r) { return .Some(r) }
+            if !(g.ops.rows[i] is .Read | .Fill | .ScopeEnd) { return .None }
+        }
+        let blood.cfg.Term.Goto { to } = g.blocks.rows[at].term else { return .None }
+        at = blood.Ordinal.index(to)
+        from = 0
+    }
+    .None
+}
+/// Whether an op waits, in the function being lowered.
+priv fn op_waits(c: Low, m: Member, g: blood.cfg.Cfg, i: u64) -> bool {
+    let root = m.graphs[c.at]
+    let n = root.header.param_count.to_u64()
+    let f = Fact { through: c.through, now: Vec.filled(n, false), kept: Vec.filled(n, false) }
+    walk_call(m, root, g, i, m.held[c.at], c.w.facts, false, mut f)
+    f.waits.is_some()
+}
+
+/// The copies a stop at op `id` runs, innermost first. `ended` when the op is the end of that one.
+priv fn way_out(m: Member, g: Body, ways: Ways, id: blood.cfg.OpId, ended: Option<u64>) -> Vec<u64> fails { Refused } {
+    let at = blood.Ordinal.index(id)
+    let from = if ended is .Some(r) { m.cleanups[ways.regions[r].owner ?? fail strange()].root } else { g.cfg.op_span(id) ?? return [] }
+    let around = [i for i in 0..m.cleanups.len() if m.cleanups[i].body.contains(from) || m.cleanups[i].root != from && m.cleanups[i].opening.contains(from) || ended is .None && m.cleanups[i].opening.contains(from)]
+    around.sort_by { a, b => m.cleanups[a].size().cmp(m.cleanups[b].size()) }
+    let out: Vec<u64> = []
+    for k in around {
+        let x = m.cleanups[k]
+        let runs = longest(ways, k)
+        if x.kind is .Provide && !x.body.contains(from) { runs = opened(g, ways, k, x, at, runs)? }
+        else if x.kind is .Defer && runs.len() == 0 { fail Refused { text: "waits in a loop that never ends, under a `defer`; give the loop a way out, so that there is an end for the `defer` to run at" } }
+        out.append_move(runs)
+    }
+    out
+}
+/// The most copies of one cleanup that run in a row: a `provide` has one for each `defer` of its
+/// layers, and fewer where a layer failed to open.
+priv fn longest(ways: Ways, k: u64) -> Vec<u64> {
+    let best: Vec<u64> = []
+    for r in 0..ways.regions.len() {
+        if !(ways.regions[r].owner is .Some(o) && o == k) { continue }
+        let all = in_a_row(ways, r, k)
+        if all.len() > best.len() { best = all }
+    }
+    best
+}
+priv fn in_a_row(ways: Ways, from: u64, k: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let r = from
+    loop {
+        match ways.regions[r].owner { .Some(o) => if o == k && !out.contains(r) { out.push(r) } else { break () }, .None => () }
+        r = ways.regions[r].next ?? break ()
+        if out.len() > ways.regions.len() { break () }
+        continue
+    }
+    out
+}
+/// Which of the layers of a `provide` are open when op `at` waits to open one more: those whose
+/// `defer` a failure there runs, or for one that can't fail, whose `defer` only needs what was made
+/// before.
+priv fn opened(g: Body, ways: Ways, k: u64, x: Cleanup, at: u64, runs: Vec<u64>) -> Vec<u64> fails { Refused } {
+    if ways.failing.lookup(at) is .Some(first) {
+        let r = first ?? return []
+        // Its own cleanups come before those of the layers.
+        for _ in 0..ways.regions.len() { if ways.regions[r].owner is .Some(o) && o == k { return in_a_row(ways, r, k) }; r = ways.regions[r].next ?? return [] }
+    }
+    let out: Vec<u64> = []
+    for r in runs {
+        let (needs, early): (bool, bool) = (false, true)
+        for u in g.cfg.uses.rows {
+            if !(ways.masked.lookup(blood.Ordinal.index(u.op)) is .Some(own) && own == r) { continue }
+            let .Local { local } = g.cfg.places.rows[blood.Ordinal.index(u.place)].root else { continue }
+            for i in 0..g.cfg.ops.rows.len() {
+                if !(g.cfg.ops.rows[i] is .Fill { dst, .. } && whole_local(g.cfg, dst) is .Some(l) && l == blood.Ordinal.index(local)) || ways.masked.contains(i) { continue }
+                if !(g.cfg.op_span(blood.Ordinal.of(i)) is .Some(e) && x.opening.contains(e)) { continue }
+                needs = true
+                if i > at { early = false }
+            }
+        }
+        if !needs { fail Refused { text: "waits while it opens a layer, beside a `defer` that doesn't say what it closes; open the layers in `provide` blocks of their own" } }
+        if early { out.push(r) }
+    }
+    out
+}
+
+/// The code of one copy, the first time it was lowered, and the first variable it made.
+pub struct Unwound { code: Js, vars: u32 }
+/// The same code with variables and labels of its own.
+priv fn another(mut c: Low, x: Unwound) -> Js {
+    let code = x.code.clone()
+    let (vars, labels) = (Map.new<u32, u32>(), Map.new<u32, u32>())
+    number_anew(mut c, x, mut code, mut vars, mut labels)
+    code
+}
+priv fn number_anew(mut c: Low, x: Unwound, mut n: Js, mut vars: Map<u32, u32>, mut labels: Map<u32, u32>) {
+    if n.op is .Block | .Loop | .Break | .Continue {
+        if labels.lookup(n.id) is .None { labels.insert(n.id, c.labels); c.labels += 1 }
+        n.id = labels.lookup(n.id) ?? n.id
+    } else if n.op is .Var | .Set | .Catch | .Kids | .Put && n.id >= x.vars {
+        if vars.lookup(n.id) is .None {
+            vars.insert(n.id, c.vars.len().to_u32())
+            let own = c.vars[n.id.to_u64()].clone()
+            c.vars.push(own)
+        }
+        n.id = vars.lookup(n.id) ?? n.id
+    }
+    for k in mut n.kids { number_anew(mut c, x, mut k, mut vars, mut labels) }
+}
+
+/// What runs before a stop at op `id` goes on, or `None` for nothing.
+priv fn stop_code(mut c: Low, m: Member, g: Body, id: blood.cfg.OpId, ended: Option<u64>) -> Option<Js> fails { Refused } {
+    let .Some(ways) = g.ways else { return .None }
+    let runs = way_out(m, g, ways, id, ended)?
+    if runs.len() == 0 { return .None }
+    // Nothing stops a cleanup.
+    let signal = c.signal
+    c.signal = .None
+    c.stops = false
+    let out: Vec<Js> = []
+    for r in runs {
+        let known = (g.labels, r.to_u32())
+        if c.unwound.lookup(known) is .Some(old) { out.push(another(mut c, old)); continue }
+        let vars = c.vars.len().to_u32()
+        let entry: blood.cfg.BlockId = blood.Ordinal.of(ways.first + r)
+        let frame = frame_of(mut c, m, ways.cut, ways.cut, entry)
+        frame.arms_stop = g.arms_stop
+        let one = body_of(ways.cut, g.groups.clone(), frame)
+        let code = written(mut c, m, one, landing(ways.cut, entry))?
+        c.unwound.insert(known, Unwound { code: code.clone(), vars })
+        out.push(code)
+    }
+    c.signal = signal
+    c.stops = true
+    .Some(js_node(.Seq, out))
+}

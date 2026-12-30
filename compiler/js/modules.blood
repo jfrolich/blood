@@ -1,0 +1,911 @@
+/// Definitions to files: lowers what the entry reaches, names everything, and writes one ES
+/// module per namespace.
+namespace blood.js
+
+/// `trace` says where in the project's source the text comes from.
+pub struct File { path: str, text: str, trace: Option<Trace> = .None }
+/// A definition JavaScript can't express, and the definition that uses it.
+pub struct Refusal { name: str, path: str, line: u64, text: str, user: str }
+/// `wasm`: the entries of the Wasm modules the files load, which the caller builds. The module of
+/// `native.answer` goes to `native/answer.wasm`.
+pub struct Output { files: Vec<File>, refused: Vec<Refusal>, wasm: Vec<str> = [] }
+
+/// One definition, lowered and tidied, waiting for names. `main` is the default export.
+priv struct Item { name: str, ns: str, path: str, line: u64 = 0, js: str, shape: Shape, code: Js, vars: Vec<Var>, public: bool, main: bool = false, server: bool = false }
+@derive(Copy)
+priv enum Shape { Function, Value }
+
+/// What the public definitions of an entry export: every function and constant, and, as far as
+/// they have a JavaScript form, the layers, the rules of refined types and the impls of traits that
+/// a caller of those functions passes them.
+pub fn exports_of(chosen: Map<str, Member>) -> (Vec<str>, Vec<str>) {
+    let (roots, extras): (Vec<str>, Vec<str>) = ([], [])
+    let bounds = Set.new<str>()
+    for m in chosen.values_view() {
+        if !m.public || m.path.ends_with("_tests.blood") { continue }
+        match m.sig.node {
+            .Fn | .Const => {
+                roots.push(m.name.clone())
+                for g in m.sig.generics { for b in g.bounds { let _ = bounds.insert((row_label(m, m.row(b.target)) ?? "").to_owned()) } }
+            }
+            .Layer | .Refined => extras.push(m.name.clone())
+            _ => ()
+        }
+    }
+    for m in chosen.values_view() { if m.public && m.sig.node is .Impl { target, .. } && bounds.contains_str(row_label(m, m.row(target)) ?? "") { extras.push(m.name.clone()) } }
+    (roots, extras)
+}
+
+/// Lowers `roots` and everything they use, and each of `extras` that has a JavaScript form. `load`
+/// finds a definition by its declared name.
+pub fn build(roots: Vec<str>, extras: Vec<str>, load: |Vec<str>| -> Vec<Option<Member>> fails E) -> Output fails E {
+    let members = Map.new<str, Member>()
+    let seen = Set.new<str>()
+    let next = roots.clone()
+    next.append_cloned(extras)
+    let wanted = next.clone()
+    while next.len() > 0 {
+        let step: Vec<str> = []
+        for name in move next { if !is_std(name) && seen.insert(name.clone()) { step.push(name) } }
+        next = []
+        for one in move load(step)? {
+            let .Some(m) = one else { continue }
+            for r in m.env.slot { if row_label(m, .Some(r)) is .Some(n) && !seen.contains_str(n) { next.push(n.to_owned()) } }
+            for g in m.graphs { layers_in(m, g, mut next) }
+            ready(mut m)
+            members.insert(m.name.clone(), m)
+        }
+    }
+    let cases = Map.new<str, str>()
+    let untagged = Set.new<str>()
+    // Each type that may have a style, the style, and the impl's own name, as the loader makes it
+    // from `js.Kebab` and the type.
+    let styled: Vec<(str, str)> = []
+    let impls: Vec<str> = []
+    for m in members.values_view() {
+        let name = m.name
+        if !(m.sig.node is .Enum | .Struct) { continue }
+        for style in ["Kebab", "Snake", "Camel", "Lower", "Untagged"] {
+            styled.push((name.clone(), style.clone()))
+            impls.push("${m.ns}.js_${style}_for_${name[last_dot(name)..name.len()]}")
+        }
+    }
+    let found = load(impls)?
+    for k in 0..found.len() {
+        let (name, style) = styled[k]
+        if !(found[k] is .Some(i) && i.sig.node is .Impl { target, .. } && (row_label(i, i.row(target)) ?? "") == "js.$style") { continue }
+        if style == "Untagged" { let _ = untagged.insert(name.clone()) } else { cases.insert(name.clone(), style.clone()) }
+    }
+    let shared = Shares { keys: Set.new(), open: [], seen: Set.new() }
+    for m in members.values_view() { share_member(m, mut shared) }
+    share_fields(mut shared, members, load)?
+    let w = Whole { facts: facts_of(members), cases, untagged, members, shares: shared.keys.clone(), natives: natives() }
+    let fresh = find_fresh(w)
+    w.fresh = fresh
+    let by_hand = find_by_hand(w.members)
+    w.hashes = by_hand.len() > 0 || w.members.values_view().any { m => m.env.names.any { n => is_partial_std(n) } }
+    w.by_hand = by_hand
+    let stds = Map.new<str, Member>()
+    let (out, items) = lower_all(wanted, w, mut stds, mut shared, load)?
+    // A function of `std` can clone a type of its own.
+    while shared.keys.len() > w.shares.len() {
+        w.shares = shared.keys.clone()
+        let (again, lowered) = lower_all(wanted, w, mut stds, mut shared, load)?
+        out = again
+        items = lowered
+    }
+    if out.refused.len() > 0 && extras.len() > 0 { leave_out(roots, extras, mut out, mut items) }
+    // A value called as a hook, such as a zustand store, is named like one.
+    let hooks = Set.new<str>()
+    for it in items { called_as_hook(it.code, mut hooks) }
+    for it in mut items { if hooks.contains(it.name) && !it.js.starts_with("use") { it.js = "use${capital(it.js)}" } }
+    // A module runs in one place.
+    for it in items {
+        if !it.server { continue }
+        for other in items {
+            if other.ns != it.ns || !runs_in_browser(other.code) { continue }
+            let why = if other.name == it.name { "is a server component and gives an element a function, which only a browser can call; move that part to a component that needs `react.Render`" } else { "is a server component in the same namespace as `${other.name}`, which runs in the browser; move one of the two" }
+            out.refused.push(Refusal { name: it.name.clone(), path: it.path.clone(), line: if w.members.get_view_str(it.name) is .Some(m) { m.line } else { 0 }, text: why, user: "" })
+            break
+        }
+    }
+    if out.refused.len() == 0 {
+        tell_apart(mut items)
+        let types = write_types(items, w)
+        out.files = write_files(move items, mut out.wasm)
+        out.files.append_move(types)
+        if write_checks(w) is .Some(f) { out.files.push(f) }
+    }
+    // The graphs of a large program take as long to free as its files take to write.
+    let left: [Member] = w.members.values_view_mut()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_for_chunks_mut(mut left, 8, |_at: u64, mut part: [Member]| -> () { for m in mut part { m.graphs = []; m.env = blood.Sigs.empty() } }) }
+    out
+}
+/// The layers a graph provides: one out of a bundle is not among the definitions it names.
+priv fn layers_in(m: Member, g: blood.cfg.Cfg, mut out: Vec<str>) {
+    for e in g.evidence { if e is .Impl { slot, .. } && row_label(m, blood.row_at(m.env, slot)) is .Some(n) { out.push(n.to_owned()) } }
+    for c in g.closures.rows { layers_in(m, c.body, mut out) }
+}
+/// What the whole program says about its parts.
+pub struct Whole {
+    facts: Facts
+    /// How each type with `impl js.Kebab for ..` spells its variants or fields.
+    cases: Map<str, str>
+    /// The enums with `impl js.Untagged for ..`, whose value is its payload alone.
+    untagged: Set<str>
+    members: Map<str, Member>
+    /// The types `.clone()` leaves shared.
+    shares: Set<str>
+    /// Functions whose result nobody else holds.
+    fresh: Set<str> = Set.new()
+    /// The project's impls of `std.Hash` that someone wrote, and those derived from one.
+    by_hand: Set<str> = Set.new()
+    /// Whether the program uses a hash that doesn't cover every part. If not, none is passed on.
+    hashes: bool = false
+    natives: Map<str, str>
+}
+
+/// A definition to lower and the one that uses it, and what came of it. Neither when it has no code.
+priv struct Job { name: str, user: str }
+priv struct Lowered { item: Option<Item> = .None, refused: Option<Refusal> = .None }
+
+/// Lowers `roots` and what they use, breadth first: every definition of one step at once. `stds`
+/// keeps the functions of `std` this needed to load.
+priv fn lower_all(roots: Vec<str>, w: Whole, mut stds: Map<str, Member>, mut shared: Shares, load: |Vec<str>| -> Vec<Option<Member>> fails E) -> (Output, Vec<Item>) fails E {
+    let out = Output { files: [], refused: [] }
+    let items: Vec<Item> = []
+    let seen = Set.new<str>()
+    let next: Vec<Job> = [Job { name: r.clone(), user: "" } for r in roots]
+    while next.len() > 0 {
+        let jobs: Vec<Job> = []
+        let wanted: Vec<str> = []
+        for job in move next {
+            if fact_of(w.facts, job.name).binding is .Some || !seen.insert(job.name.clone()) { continue }
+            let plain = plain_name(job.name)
+            if is_std(plain) && !stds.contains(plain) && !wanted.contains(plain) { wanted.push(plain) }
+            jobs.push(job)
+        }
+        next = []
+        for one in move load(wanted)? {
+            let .Some(m) = one else { continue }
+            ready(mut m)
+            share_member(m, mut shared)
+            stds.insert(m.name.clone(), m)
+        }
+        share_fields(mut shared, w.members, load)?
+        let all = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map_dynamic(jobs.view_of(), 1, |job: Job| -> Lowered { lower_job(job, w, stds) }) }
+        for one in move all {
+            if one.refused is .Some(r) { out.refused.push(r.clone()) }
+            if one.item is .Some(it) { uses_of(it.code, it.name, mut next) }
+            if one.item is .Some { let Lowered { item, .. } = move one; if item is .Some(it) { items.push(it) } }
+        }
+    }
+    (out, items)
+}
+/// The other version of a function, for one that waits or yields, is another way to print the same one.
+priv fn plain_name(name: str) -> str { name[0..std.text.find(name, "~") ?? name.len()].clone() }
+priv fn lower_job(job: Job, w: Whole, stds: Map<str, Member>) -> Lowered {
+    let plain = plain_name(job.name)
+    let twin: Pause = if job.name.ends_with(twin_mark(.Waits)) { .Waits } else if job.name.ends_with(twin_mark(.Yields)) { .Yields } else { .Never }
+    let found = if is_std(plain) { stds.get_view_str(plain) } else { w.members.get_view_str(plain) }
+    let .Some(m) = found else { return Lowered { refused: .Some(Refusal { name: job.name.clone(), path: "", line: 0, text: "is not part of this build", user: job.user.clone() }) } }
+    try {
+        check_rules(m, w.facts)?
+        let .Some(it) = lower_member(m, w, twin)? else { return Lowered {} }
+        it.line = m.line
+        if !(twin is .Never) { it.name = job.name.clone(); it.js = "${it.js}${if twin is .Waits { "Async" } else { "Yielding" }}"; it.public = false; it.main = false }
+        Lowered { item: .Some(it) }
+    } catch { Refused { text } => Lowered { refused: .Some(Refusal { name: job.name.clone(), path: m.path.clone(), line: m.line, text, user: job.user.clone() }) } }
+}
+/// Drops the extras that lead to a refusal, and what only they use.
+priv fn leave_out(roots: Vec<str>, extras: Vec<str>, mut out: Output, mut items: Vec<Item>) {
+    let uses = Map.new<str, Vec<str>>()
+    for it in items { let found: Vec<Job> = []; uses_of(it.code, "", mut found); uses.insert(it.name.clone(), [j.name.clone() for j in found]) }
+    let refused = Set.new<str>()
+    for r in out.refused { let _ = refused.insert(r.name.clone()) }
+    let kept = used_by(roots, uses)
+    for name in extras {
+        let more = used_by([name.clone()], uses)
+        if !(more.items_view().any { x => refused.contains(x) }) { for x in more.items_view() { let _ = kept.insert(x.clone()) } }
+    }
+    out.refused.retain { r => kept.contains(r.name) }
+    items.retain { it => kept.contains(it.name) }
+}
+/// These definitions and all they lead to.
+priv fn used_by(from: Vec<str>, uses: Map<str, Vec<str>>) -> Set<str> {
+    let out = Set.new<str>()
+    let work = from.clone()
+    while work.len() > 0 {
+        let name = work.try_pop() ?? break
+        if out.insert(name.clone()) && uses.get_view(name) is .Some(more) { work.append_cloned(more) }
+    }
+    out
+}
+/// Readies the graphs of a definition: failures get edges, and `held` is filled in.
+priv fn ready(mut m: Member) { for g in mut m.graphs { land_failures(mut g) }; let held = [held_closures(m.graphs[i]) for i in 0..m.graphs.len()]; m.held = held }
+priv fn called_as_hook(n: Js, mut out: Set<str>) {
+    if n.op is .Raw && n.id == 1 && n.text.starts_with("#0(") && n.kids[0].op is .Def { let _ = out.insert(n.kids[0].text.clone()) }
+    for k in n.kids { called_as_hook(k, mut out) }
+}
+priv fn is_std(name: str) -> bool { name.starts_with("std.") }
+priv fn uses_of(n: Js, user: str, mut queue: Vec<Job>) {
+    if n.op is .Def { queue.push(Job { name: n.text.clone(), user: user.clone() }) }
+    for k in n.kids { uses_of(k, user, mut queue) }
+}
+
+/// The variables of graph `at`: its locals first, so a local's number is its variable.
+priv fn start(m: Member, at: u64, named: bool, w: Whole) -> Low from { m, w } {
+    let cfg = m.graphs[at]
+    let c = Low { w, at, placed: true }
+    let params = cfg.header.param_count.to_u64()
+    for i in 0..cfg.locals.rows.len() {
+        let given = if named && cfg.locals.rows[i].pres_local is .Some(k) { m.locals.get_cloned(k.to_u64()) ?? "" } else { "" }
+        // The list a comprehension fills is `list_0`.
+        if given.starts_with("list_") && given.byte(given.len() - 1) <= '9' { given = "_list" }
+        let hidden = given.is_empty() || given.starts_with("_")
+        let v = c.fresh(given, if i < params { .Param } else if hidden { .Hidden } else { .User })
+        c.vars[v.to_u64()].scalar = is_scalar(cfg, cfg.locals.rows[i].ty)
+        // JavaScript passes a `function*` nothing to give its items to.
+        if i >= params && is_named(m, cfg, cfg.locals.rows[i].ty, "js.Yield") { c.vars[v.to_u64()].kind = .Hidden }
+        c.vars[v.to_u64()].record = ty_node(cfg, cfg.locals.rows[i].ty) is .Named { slot, .. } && is_props(m, blood.row_at(m.env, slot))
+    }
+    find_frozen(mut c, m, cfg, params)
+    find_taken(mut c, m, cfg)
+    find_whole(mut c, m, cfg)
+    c
+}
+
+/// Where a bound's dictionary goes among the others: parameter by parameter, by the name of the
+/// trait. The order the checker keeps bounds in is its own business.
+priv fn bound_place(param: u64, of: str) -> str { "${if param < 10 { "0" } else { "" }}$param $of" }
+/// A dictionary parameter for each bound that carries code.
+priv fn add_bounds(mut c: Low, m: Member, first: u64) -> Vec<Js> {
+    let out: Vec<(str, Js)> = []
+    for i in 0..m.sig.generics.len() {
+        for k in 0..m.sig.generics[i].bounds.len() {
+            let row = m.row(m.sig.generics[i].bounds[k].target)
+            let name = row_label(m, row) ?? continue
+            if name == "std.Copy" { c.copies.push(i.to_u32()) }
+            if !(row is .Some(r) && takes_dictionary(c.w, m, r)) { continue }
+            let short = name[last_dot(name)..name.len()].clone()
+            let id = c.fresh(short.ascii_lower_str(), .Param)
+            c.bounds.push(Bound { param: i.to_u32(), bound: k.to_u32(), id, of: name.to_owned(), clone: name == "std.Clone" })
+            out.push((bound_place(i, name), js_var(id)))
+        }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    [d.1.clone() for d in out]
+}
+/// Whether a bound by this trait carries code: its methods, or how to copy.
+priv fn takes_dictionary(w: Whole, m: Member, row: u32) -> bool {
+    match row_label(m, .Some(row)) ?? "" {
+        "std.Clone" => true
+        "std.Hash" => w.hashes
+        _ => m.env.sig_view(row.to_u64()).node is .Trait { ops, .. } && ops.len() > 0
+    }
+}
+priv fn last_dot(s: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == '.' { at = i + 1 } }
+    at
+}
+
+/// The JavaScript of one definition; `None` for a type, a trait or a test, which have none.
+/// `twin` for the version whose own functions pause.
+priv fn lower_member(m: Member, w: Whole, twin: Pause) -> Option<Item> fails { Refused } {
+    match m.sig.node {
+        .Fn { params, ret, .. } => {
+            let .Some(cfg) = m.body() else { fail Refused { text: "has no body" } }
+            let fact = fact_of(w.facts, m.name)
+            let kind = fact.kind
+            let c = start(m, m.ops, true, w)
+            c.component = kind is .Component | .Hook
+            let pause = if twin is .Never { fact.pause() } else { twin }
+            // One that yields is made again for functions that do.
+            c.through = if twin is .Never && pause is .Yields { .Never } else { pause }
+            // JavaScript may leave a generator at any `yield`.
+            c.stops = fact.stops || pause is .Yields
+            check_given(c)?
+            if once_of(m) is .Some(made) {
+                let does = closure_does(m, cfg, m.held[c.at], w.facts, blood.Ordinal.index(made), .Never)
+                if does.yields is .Some(path) { fail Refused { text: "makes a value that ${chain(path)} and that yields, which only a generator can" } }
+                if does.waits is .Some(path) { fail Refused { text: "makes a value that ${chain(path)} and that waits; keep the promise of `js.start` instead" } }
+                let block = cfg.closures.rows[blood.Ordinal.index(made)]
+                let value = js_call(function_of(mut c, m, block.body, [], .None)?, [])
+                finish_code(mut value, mut c.vars)?
+                return .Some(Item { name: m.name.clone(), ns: m.ns.clone(), path: m.path.clone(), js: def_name(m, kind), shape: .Value, code: value, vars: c.vars, public: m.public })
+            }
+            let dicts = add_bounds(mut c, m, 0)
+            let services = add_services(mut c, m, needed(m, m.name, m.sig))
+            if fact.stops && pause is .Waits { c.signal = .Some(c.fresh("signal", .Param)) }
+            let f = function_of(mut c, m, cfg, [blood.Ordinal.of(i) for i in 0..params.len()], .None)?
+            // A helper that takes the builder gives its children back.
+            if f.op is .Kids { f = js_node(.Arrow, [js_node(.Params, []), js_node(.Seq, [js_node(.Return, [fragment(f)])])]) }
+            if kind is .Component && services.len() + dicts.len() > 0 {
+                // React gives a component one argument, so its services and dictionaries come as props.
+                if params.len() == 0 { f.kids[0].kids.push(js_var(c.fresh("props", .Param))) }
+                let from = f.kids[0].kids[0].clone()
+                let body: Vec<Js> = [js_set(id, Js { op: .Get, text: service_prop(name), fixed: true, kids: [from.clone()] }) for (name, id) in services]
+                for b in c.bounds { body.push(js_set(b.id, Js { op: .Get, text: bound_prop(b.of, b.param.to_u64()), fixed: true, kids: [from.clone()] })) }
+                body.push(f.kids[1].clone())
+                f.kids[1] = js_node(.Seq, body)
+            } else { f.kids[0].kids.append_move(dicts); for (_, id) in services { f.kids[0].kids.push(js_var(id)) } }
+            if c.signal is .Some(s) { f.kids[0].kids.push(js_var(s)) }
+            if pause is .Yields { f.text = GENERATOR }
+            finish_code(mut f, mut c.vars)?
+            if kind is .Component | .Helper { check_layers(f)? }
+            let shape: Shape = .Function
+            let js = def_name(m, kind)
+            // `tidy` may have found that the function only forwards to another one.
+            if !(f.op is .Arrow) { shape = .Value }
+            .Some(Item { name: m.name.clone(), ns: m.ns.clone(), path: m.path.clone(), js, shape, code: f, vars: c.vars, public: m.public, main: m.public && is_default_name(m), server: is_server(m) })
+        }
+        .Const => {
+            let .Some(cfg) = m.body() else { fail Refused { text: "has no value" } }
+            let c = start(m, m.ops, true, w)
+            let value = js_call(function_of(mut c, m, cfg, [], .None)?, [])
+            finish_code(mut value, mut c.vars)?
+            .Some(Item { name: m.name.clone(), ns: m.ns.clone(), path: m.path.clone(), js: def_name(m, .Plain), shape: .Value, code: value, vars: c.vars, public: m.public })
+        }
+        .Impl { target, .. } => {
+            let row = m.row(target) ?? fail Refused { text: "implements a trait this build did not load" }
+            let trait_name = row_label(m, .Some(row)) ?? ""
+            let blood.SigNode.Trait { ops: methods, .. } = m.env.sig_view(row.to_u64()).node else { return .None }
+            if methods.len() == 0 || trait_name.starts_with("std.meta.") || trait_name.starts_with("bind.") { return .None }
+            let c = Low { w }
+            let whole = js_node(.Obj, [])
+            // The methods share the dictionaries of the type's own bounds, and a default calls the
+            // other methods of the object it ends up in.
+            let dicts = add_bounds(mut c, m, 0)
+            let itself = c.fresh("self", .User)
+            for o in impl_ops(m) {
+                let from: view Member = if o.inherited { w.members.get_view_str(trait_name) ?? fail Refused { text: "takes a default method from `$trait_name`, which this build did not load" } } else { m }
+                // Each method has its own locals, so it is lowered alone and then moved up.
+                let own = start(from, o.at, false, w)
+                // A default is from the trait's own file.
+                if o.inherited { own.placed = false }
+                let outer = own.fresh("", .Param)
+                let given: Vec<Js> = []
+                if o.inherited { own.bounds = [Bound { param: 0, bound: 0, id: outer, of: trait_name.to_owned(), clone: false }] } else { given = add_bounds(mut own, m, 0) }
+                let count = from.graphs[o.at].header.param_count.to_u64()
+                for p in 0..count { own.vars[p].name = if trait_name == "std.Show" { "value" } else { "abcd"[p % 4..p % 4 + 1].clone() } }
+                for p in 0..count { if lends_cell(m.env.sig_view(row.to_u64()), methods[o.op.to_u64()], p) { let _ = own.cells.insert(p.to_u32()) } }
+                let result: Option<u32> = if trait_name == "std.Show" { .Some(1) } else { .None }
+                if result is .Some { own.vars[1] = Var { name: "text", kind: .Hidden }; own.cells.clear() }
+                let yields = fact_of(w.facts, op_key(trait_name, o.op)).yields.is_some()
+                own.stops = yields
+                let f = function_of(mut own, from, from.graphs[o.at], [blood.Ordinal.of(p) for p in 0..count], result)?
+                if yields { f.text = GENERATOR }
+                if !lands(f, [], .Written) { fail lost() }
+                tidy(mut f, mut own.vars)
+                let base = c.vars.len().to_u32()
+                shift(mut f, base)
+                rename(mut f, base + outer, itself)
+                for d in 0..given.len() { rename(mut f, given[d].id + base, dicts[d].id) }
+                c.vars.append_move(own.vars)
+                whole.kids.push(js_named(.Field, js_field(methods[o.op.to_u64()].name), [f]))
+            }
+            // The runtime tells keys apart by all their parts, unless some part has a hash of its own.
+            if trait_name == "std.Hash" && !w.by_hand.contains(m.name) && (m.derived || is_plain_std(m.name)) {
+                let all = js_lit("true")
+                for b in c.bounds { if b.of == "std.Hash" { let one = js_named(.Get, "plain", [js_var(b.id)]); all = if all.op is .Lit { one } else { js_named(.Bin, "&&", [all, one]) } } }
+                whole.kids.push(js_named(.Field, "plain", [all]))
+            }
+            if whole.mentions(itself) > 0 { whole = with_itself(whole, itself) }
+            if dicts.len() > 0 { whole = js_node(.Arrow, [js_node(.Params, dicts), js_node(.Seq, [js_node(.Return, [whole])])]) }
+            finish_tidied(mut whole, mut c.vars)?
+            .Some(Item { name: m.name.clone(), ns: m.ns.clone(), path: m.path.clone(), js: def_name(m, .Plain), shape: .Value, code: whole, vars: c.vars, public: m.public })
+        }
+        .Refined => {
+            let .Some(cfg) = m.body() else { fail Refused { text: "has no rule" } }
+            let c = start(m, m.ops, true, w)
+            let f = function_of(mut c, m, cfg, [blood.Ordinal.of(0)], .None)?
+            finish_code(mut f, mut c.vars)?
+            .Some(Item { name: m.name.clone(), ns: m.ns.clone(), path: m.path.clone(), js: "is${capital(def_name(m, .Plain))}", shape: .Function, code: f, vars: c.vars, public: m.public })
+        }
+        // Its own code is made of system calls.
+        .Layer => lower_layer(m, w)?
+        _ => .None
+    }
+}
+/// The runtime's version of a layer that is made of system calls.
+priv fn system_layer(name: str) -> Option<str> {
+    match name {
+        "std.sys.SystemStdio" => .Some("stdio")
+        "std.sys.SystemFs" => .Some("files")
+        "std.sys.SystemEnv" | "std.sys.Env.Snapshot" => .Some("environment")
+        "std.sys.SystemProcess" => .Some("processes")
+        "std.sys.Clock.Live" => .Some("clock")
+        "std.sys.Random.Live" => .Some("random")
+        _ => .None
+    }
+}
+/// A layer as an object with a method per operation, or a function that makes one from what the
+/// layer holds and the services it needs. The code that provides it runs its `defer`.
+priv fn lower_layer(m: Member, w: Whole) -> Option<Item> fails { Refused } {
+    let blood.SigNode.Layer { state, services, needs, .. } = m.sig.node else { return .None }
+    if system_layer(m.name) is .Some(code) { return .Some(Item { name: m.name.clone(), ns: m.ns.clone(), path: m.path.clone(), js: layer_name(def_name(m, .Plain)), shape: .Value, code: js_named(.Rt, code, []), vars: [], public: true }) }
+    let c = Low { w }
+    let held = [c.fresh(f.name, .Param) for f in state]
+    let given: Vec<(str, u32)> = []
+    let index: u32 = 0
+    for n in needs {
+        let row = m.row(n) ?? continue
+        if !m.env.sig_view(row.to_u64()).takes_evidence() { continue }
+        let name = row_label(m, .Some(row)) ?? ""
+        if name != TASKS { let id = c.fresh(service_word(name), .Param); given.push((name.to_owned(), id)); c.services.push(Given { param: index, value: js_var(id) }) }
+        index += 1
+    }
+    // A default calls the other operations of the layer it ends up in.
+    let itself = c.fresh("self", .User)
+    let whole = js_node(.Obj, [])
+    let ops = layer_ops(m)
+    for o in ops {
+        if (ops.any { x => x.name == o.name && x.service != o.service }) { fail Refused { text: "has two operations called `${o.name}`; give each service a layer of its own" } }
+        let from: view Member = if o.inherited { w.members.get_view_str(o.service) ?? fail Refused { text: "takes a default of `${o.service}`, which this build did not load" } } else { m }
+        let own = start(from, o.at, true, w)
+        if o.inherited { own.placed = false }
+        let fact = fact_of(w.facts, op_key(o.service, o.op))
+        check_yields(fact)?
+        own.through = if fact.waits is .Some { .Waits } else { .Never }
+        own.stops = fact.stops || fact.yields.is_some()
+        let base = c.vars.len().to_u32()
+        // What it takes from the layer is numbered once the two are one.
+        let outer = own.fresh("", .Param)
+        if o.inherited { own.services = [Given { param: 0, value: js_var(outer) }] }
+        else { own.services = [Given { param: s.param, value: js_var(own.fresh("", .Param)) } for s in c.services] }
+        if fact.waits.is_some() && fact.stops { own.signal = .Some(own.fresh("signal", .Param)) }
+        let f = function_of(mut own, from, from.graphs[o.at], [blood.Ordinal.of(p) for p in 0..o.params], .None)?
+        if own.signal is .Some(s) { f.kids[0].kids.push(js_var(s)) }
+        if fact.yields is .Some { f.text = GENERATOR }
+        shift(mut f, base)
+        if o.inherited { rename(mut f, base + outer, itself) } else {
+            // A parameter of the layer has its name only in the methods.
+            for i in 0..held.len() { c.vars[held[i].to_u64()].name = own.vars[o.params + i].name.clone() }
+            for i in 0..held.len() { rename(mut f, base + (o.params + i).to_u32(), held[i]) }
+            for i in 0..own.services.len() { rename(mut f, base + own.services[i].value.id, c.services[i].value.id) }
+        }
+        c.vars.append_move(own.vars)
+        whole.kids.push(js_named(.Field, js_field(o.name), [f]))
+    }
+    if whole.mentions(itself) > 0 { whole = with_itself(whole, itself) }
+    let takes = [js_var(id) for id in held]
+    for (_, id) in given { takes.push(js_var(id)) }
+    if takes.len() > 0 { whole = js_rt("layer", [js_node(.Arrow, [js_node(.Params, takes), js_node(.Seq, [js_node(.Return, [whole])])])]) }
+    finish_code(mut whole, mut c.vars)?
+    .Some(Item { name: m.name.clone(), ns: m.ns.clone(), path: m.path.clone(), js: layer_name(def_name(m, .Plain)), shape: .Value, code: whole, vars: c.vars, public: m.public })
+}
+/// An object whose methods call each other through the variable `itself`.
+priv fn with_itself(move whole: Js, itself: u32) -> Js { js_call(js_node(.Arrow, [js_node(.Params, []), js_node(.Seq, [js_set(itself, whole), js_node(.Return, [js_var(itself)])])]), []) }
+priv fn shift(mut n: Js, by: u32) {
+    if n.op is .Var | .Set | .Kids | .Put | .Catch { n.id += by }
+    for k in mut n.kids { shift(mut k, by) }
+}
+priv fn finish_code(mut n: Js, mut vars: Vec<Var>) fails { Refused } {
+    if !lands(n, [], .Written) { fail lost() }
+    finish_tidied(mut n, mut vars)?
+}
+/// The same for code that was checked and may have been tidied before.
+priv fn finish_tidied(mut n: Js, mut vars: Vec<Var>) fails { Refused } {
+    tidy(mut n, mut vars)
+    to_jsx(mut n, mut vars)?
+    tidy(mut n, mut vars)
+    write_deps(mut n, mut vars)?
+    tidy(mut n, mut vars)
+    key_props(mut n)
+    // Reading what nothing wrote would be a mistake of this compiler.
+    let u = js_uses(n, vars.len())
+    for i in 0..vars.len() { if u.reads[i] > 0 && u.writes[i] == 0 { fail lost() } }
+    if !lands(n, [], .Tidied) { fail lost() }
+    declare(mut n, vars.len())
+    mark_jumps(mut n, .None)
+}
+
+priv fn lost() -> Refused { Refused { text: "could not be written as JavaScript, which is a bug in this compiler; please report it" } }
+/// `flow` only leaves blocks, and `tidy` turns the end of a loop into a `break` out of that loop.
+@derive(Copy)
+priv enum Stage { Written, Tidied }
+/// Whether every `break` and `continue` names a statement around it, a loop for a `continue`. That
+/// is what makes the nested statements do the same as the graph `flow` read.
+priv fn lands(n: Js, around: Vec<(u32, bool)>, stage: Stage) -> bool {
+    match n.op {
+        .Break | .Continue => return for k in 0..around.len() { let (id, turns) = around[around.len() - 1 - k]; if id == n.id { break if n.op is .Continue { turns } else { !turns || stage is .Tidied } } } else { false }
+        .Block | .Loop | .For | .ForOf => {
+            let inner = around.clone()
+            inner.push((n.id, !(n.op is .Block)))
+            n.kids.all { k => lands(k, inner, stage) }
+        }
+        .Arrow => n.kids.all { k => lands(k, [], stage) }
+        _ => n.kids.all { k => lands(k, around, stage) }
+    }
+}
+
+/// `card` as `Card`, which JSX needs to tell a component from a tag.
+priv fn capital(s: str) -> str {
+    let head = s[0..1].clone()
+    let rest = s[1..s.len()].clone()
+    "${head.ascii_upper_str()}$rest"
+}
+/// `Server` as `serverLayer`: React takes a call to a capital name for a component.
+priv fn layer_name(s: str) -> str { "${s[0..1].clone().ascii_lower_str()}${s[1..s.len()]}Layer" }
+priv fn is_default_name(m: Member) -> bool { m.name == "${m.ns}.default" }
+priv fn def_name(m: Member, kind: Kind) -> str {
+    let label = if m.name.starts_with("${m.ns}.") { m.name[m.ns.len() + 1..m.name.len()].clone() } else { m.name.clone() }
+    // The default export is named after its module, for React's own messages.
+    if is_default_name(m) { label = m.ns[last_dot(m.ns)..m.ns.len()].clone() }
+    let out: str = ""
+    // `Store.use_it` is `useStoreIt`: React looks for `use` at the front.
+    let last = last_dot(label)
+    if kind is .Hook && last > 0 {
+        let owner = label[0..last].clone()
+        let rest = label[last + 4..label.len()].clone()
+        label = "use_${owner.replace(".", "_")}$rest"
+    }
+    for part in label.split(".") {
+        if !out.is_empty() { out.push("_") }
+        out.push(if m.sig.node is .Const { part.clone() } else { camel(part) })
+    }
+    let clean: str = ""
+    for c in out.chars() { if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' { clean.push_scalar(c) } }
+    let value = m.sig.node is .Fn { ret, .. } && kind is .Once && (sig_type(m, ret) == "react.Component" || sig_type(m, ret) == "react.Context")
+    if kind is .Component || value { clean = capital(clean) }
+    if is_reserved(clean) { "${clean}_" } else { clean }
+}
+
+// Files.
+
+priv fn module_path(ns: str) -> str { ns.replace(".", "/") }
+/// How a module names another: `./lib.js`, `../std.js`.
+pub fn import_path(from: str, to: str) -> str {
+    let here = from.split("/")
+    let there = to.split("/")
+    let shared: u64 = 0
+    while shared + 1 < here.len() && shared + 1 < there.len() && here[shared] == there[shared] { shared += 1 }
+    let up = here.len() - 1 - shared
+    let rest = std.text.join([there[i].clone() for i in shared..there.len()], "/")
+    if up == 0 { "./$rest" } else { "${"../".repeat(up)}$rest" }
+}
+priv fn has_jsx(n: Js) -> bool { n.op is .Elem || n.kids.any { k => has_jsx(k) } }
+
+priv fn write_files(move items: Vec<Item>, mut wasm: Vec<str>) -> Vec<File> {
+    let spaces: Vec<str> = []
+    let ends = Map.new<str, str>()
+    // An import takes the default export by the word `default`.
+    let mains = Set.new<str>()
+    let homes = Map.new<str, (str, str)>()
+    let uses = uses_among(items)
+    let moved = part_values(mut items, uses)
+    for one in moved { if !spaces.contains(one.ns) { spaces.push(one.ns.clone()) } }
+    for it in items {
+        if !spaces.contains(it.ns) { spaces.push(it.ns.clone()) }
+        if it.main { let _ = mains.insert(it.name.clone()) }
+        homes.insert(it.name.clone(), (it.ns.clone(), it.js.clone()))
+        if has_jsx(it.code) { ends.insert(it.ns.clone(), ".jsx") }
+    }
+    // Hidden definitions another module uses are exported too.
+    let wanted = Set.new<str>()
+    for it in items {
+        let used: Vec<Job> = []
+        uses_of(it.code, it.name, mut used)
+        for u in used { if homes.lookup(u.name) is .Some((ns, _)) && ns != it.ns { let _ = wanted.insert(u.name.clone()) } }
+    }
+    let all = Homes { items, uses, ends, mains, homes, wanted, moved }
+    let made = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map_dynamic(spaces.view_of(), 1, |ns: str| -> Module { write_module(ns, all) }) }
+    let out: Vec<File> = []
+    let runtime = false
+    for m in move made {
+        if m.runtime { runtime = true }
+        for entry in m.wasm { if !wasm.contains(entry) { wasm.push(entry.clone()) } }
+        let Module { file, .. } = move m
+        out.push(file)
+    }
+    for entry in wasm {
+        runtime = true
+        let path = "${module_path(entry)}.wasm.js"
+        let file = entry.split(".")
+        let name = file[file.len() - 1].clone()
+        out.push(File { path: path.clone(), text: """
+// Written by `blood build --emit js` to load `$entry`.
+import { openWasm } from "${import_path(path, "blood-runtime.js")}";
+
+export default await openWasm(new URL("./$name.wasm", import.meta.url));
+
+""" })
+    }
+    if runtime { out.push(File { path: "blood-runtime.js", text: RUNTIME }) }
+    out
+}
+/// A value that moved to another module, and the names it has there and in its own namespace.
+priv struct Moved { ns: str, path: str, from: str, made: str, name: str, main: bool }
+priv fn uses_among(items: Vec<Item>) -> Vec<Vec<u64>> {
+    let at = Map.with_capacity<str, u64>(items.len())
+    for i in 0..items.len() { at.insert(items[i].name.clone(), i) }
+    let out: Vec<Vec<u64>> = []
+    for it in items {
+        let found: Vec<Job> = []
+        uses_of(it.code, "", mut found)
+        let own: Vec<u64> = []
+        for f in found { if at.lookup(f.name) is .Some(to) && !own.contains(to) { own.push(to) } }
+        out.push(own)
+    }
+    out
+}
+/// Moves values out of namespaces that import each other. Such modules load one after the other, so
+/// a value made from one of the other's could come too early. The values go to a module of their
+/// own, which needs only functions from the namespaces, and those are there from the start.
+priv fn part_values(mut items: Vec<Item>, uses: Vec<Vec<u64>>) -> Vec<Moved> {
+    let imports = Map.new<str, Vec<str>>()
+    for i in 0..items.len() {
+        for to in uses[i] {
+            let ns = items[to].ns.clone()
+            if ns != items[i].ns && !(imports.get_view(items[i].ns) is .Some(known) && known.contains(ns)) { imports.push_entry(items[i].ns.clone(), ns) }
+        }
+    }
+    let circles = Map.new<str, Vec<str>>()
+    for (ns, _) in imports.entries() {
+        let circle: Vec<str> = []
+        for other in used_by([ns.clone()], imports).items_view() { if used_by([other.clone()], imports).contains(ns) { circle.push(other.clone()) } }
+        if circle.len() > 1 { circle.sort(); circles.insert(ns.clone(), circle) }
+    }
+    // Only where a value reads one of another namespace while its own module loads.
+    let split = Set.new<str>()
+    for i in 0..items.len() {
+        if !(items[i].shape is .Value) { continue }
+        let .Some(circle) = circles.get_view(items[i].ns) else { continue }
+        let seen: Vec<bool> = Vec.filled(items.len(), false)
+        let work: Vec<u64> = [i]
+        while work.try_pop() is .Some(k) {
+            if seen[k] { continue }
+            seen[k] = true
+            if items[k].shape is .Value && items[k].ns != items[i].ns && circle.contains(items[k].ns) { let _ = split.insert(circle[0].clone()); break }
+            work.append_cloned(uses[k])
+        }
+    }
+    let out: Vec<Moved> = []
+    let taken = Set.new<str>()
+    for it in mut items {
+        if !(it.shape is .Value) { continue }
+        let .Some(circle) = circles.get_view(it.ns) else { continue }
+        if !split.contains(circle[0]) { continue }
+        // No namespace has a hyphen in its name.
+        let to = "${circle[0]}-values"
+        let made = free_name(it.js, taken)
+        let _ = taken.insert(made.clone())
+        if it.public { out.push(Moved { ns: it.ns.clone(), path: it.path.clone(), from: to.clone(), made: made.clone(), name: it.js.clone(), main: it.main }) }
+        it.ns = to
+        it.js = made
+        it.main = false
+    }
+    out
+}
+/// Gives each definition of a namespace a name of its own.
+priv fn tell_apart(mut items: Vec<Item>) {
+    let taken = Map.new<str, Set<str>>()
+    for it in mut items {
+        let own = taken.remove(it.ns) ?? Set.new<str>()
+        let name = free_name(it.js, own)
+        if !is_reserved(it.js) { it.js = name.clone() }
+        let _ = own.insert(name)
+        taken.insert(it.ns.clone(), own)
+    }
+}
+
+/// Every definition of the build, and what one module needs to know to import from another.
+priv struct Homes {
+    items: Vec<Item>
+    /// The definitions each one mentions.
+    uses: Vec<Vec<u64>>
+    /// `.jsx` for the namespaces with elements.
+    ends: Map<str, str>
+    mains: Set<str>
+    /// The namespace and the name of each definition.
+    homes: Map<str, (str, str)>
+    /// Definitions another module uses.
+    wanted: Set<str>
+    moved: Vec<Moved>
+}
+/// A module, the Wasm modules it loads, and whether it uses the runtime.
+priv struct Module { file: File, wasm: Vec<str>, runtime: bool }
+priv fn write_module(ns: str, all: Homes) -> Module {
+    let mine = [i for i in 0..all.items.len() if all.items[i].ns == ns]
+    let wasm: Vec<str> = []
+    let file = "${module_path(ns)}${all.ends.lookup(ns) ?? ".js"}"
+    let taken = Set.new<str>()
+    let defs = Map.new<str, str>()
+    let exports: Vec<(str, str)> = []
+    for i in mine {
+        let it = all.items[i]
+        let name = free_name(it.js, taken)
+        let _ = taken.insert(name.clone())
+        defs.insert(it.name.clone(), name)
+    }
+    let head: str = ""
+    // Everything the module mentions from elsewhere, grouped by where it lives.
+    let used: Vec<Js> = []
+    let calls_runtime = false
+    for i in mine { mentions_into(all.items[i].code, mut used, mut calls_runtime) }
+    let imports = Map.new<str, str>()
+    let lines = Map.new<str, Vec<str>>()
+    let bases = Map.new<str, str>()
+    for u in used {
+        if u.op is .Def {
+            if defs.contains(u.text) { continue }
+            let (home, js) = all.homes.lookup(u.text) ?? continue
+            let name = free_name(js, taken)
+            let _ = taken.insert(name.clone())
+            defs.insert(u.text.clone(), name.clone())
+            let path = import_path(file, "${module_path(home)}${all.ends.lookup(home) ?? ".js"}")
+            lines.push_entry(path, if all.mains.contains(u.text) { "default as $name" } else if name == js { name } else { "$js as $name" })
+        } else {
+            if imports.contains(u.text) { continue }
+            let parts = u.text.split("\n")
+            let from = parts[0].clone()
+            let path = parts[1].split(".")
+            let first = path[0].clone()
+            let base = "$from\n$first"
+            let name = match bases.lookup(base) { .Some(known) => known, .None => {
+                let made = free_name(if first == "default" || first == "*" { module_word(from) } else { first }, taken)
+                let _ = taken.insert(made.clone())
+                bases.insert(base, made.clone())
+                lines.push_entry(from.clone(), if first == "*" { "* as $made" } else if made == first { made.clone() } else { "$first as $made" })
+                made
+            } }
+            for i in 1..path.len() { name.push(".${path[i]}") }
+            imports.insert(u.text.clone(), name)
+        }
+    }
+    for (from, names) in lines.entries() {
+        let path = if from.starts_with(WASM) {
+            let entry = from[WASM.len()..from.len()].clone()
+            if !wasm.contains(entry) { wasm.push(entry.clone()) }
+            import_path(file, "${module_path(entry)}.wasm.js")
+        } else { from.clone() }
+        let plain = [n.clone() for n in names if !n.starts_with("* as ") && !n.starts_with("default as ")]
+        for n in names {
+            if n.starts_with("* as ") { head.push("import $n from ${quoted(path)};\n") }
+            if n.starts_with("default as ") { head.push("import ${n[11..n.len()]} from ${quoted(path)};\n") }
+        }
+        if plain.len() > 0 { head.push("import { ${std.text.join(plain, ", ")} } from ${quoted(path)};\n") }
+    }
+    if calls_runtime {
+        head.push("import * as $$ from \"${import_path(file, "blood-runtime.js")}\";\n")
+    }
+    // Frameworks that render on a server need to know which modules run in the browser.
+    let client = if (mine.any { i => runs_in_browser(all.items[i].code) }) { "\"use client\";\n" } else { "" }
+    let sources: Vec<str> = []
+    let elsewhere = [k for k in 0..all.moved.len() if all.moved[k].ns == ns]
+    let text = "$client// Written by `blood build --emit js` from ${if mine.len() > 0 { all.items[mine[0]].path.clone() } else { all.moved[elsewhere[0]].path.clone() }}.\n$head"
+    for i in in_order(all, mine) {
+        let it = all.items[i]
+        // What a derive wrote is in no file.
+        let source = if it.path.is_empty() { 0 } else { for k in 0..sources.len() { if sources[k] == it.path { break k } } else { sources.push(it.path.clone()); sources.len() - 1 } }
+        let names = Names { vars: name_vars(it.code, it.vars, taken), defs, imports, source }
+        let name = defs.lookup(it.name) ?? it.js.clone()
+        let shared = it.public || all.wanted.contains(it.name)
+        let export = if it.main { "export default " } else if shared && name == it.js { "export " } else { "" }
+        if shared && !it.main && name != it.js { exports.push((name.clone(), it.js.clone())) }
+        text.push("\n${mark(source, if it.path.is_empty() { 0 } else { it.line * COLS + 1 })}")
+        text.push(if it.shape is .Function {
+            "$export${if it.code.kids[1].waits() { "async " } else { "" }}function${it.code.text} $name(${list(names, it.code.kids[0].kids, 0, 0)}) ${block(names, it.code.kids[1], 0)}\n"
+        } else { "${export}const $name = ${expr(names, it.code, 2, 0)};\n" })
+    }
+    for (name, js) in exports { text.push("export { $name as $js };\n") }
+    for k in elsewhere {
+        let one = all.moved[k]
+        let name = if one.main { "default" } else { one.name.clone() }
+        text.push("export { ${if one.made == name { name } else { "${one.made} as $name" }} } from \"${import_path(file, "${module_path(one.from)}${all.ends.lookup(one.from) ?? ".js"}")}\";\n")
+    }
+    let (plain, trace) = unmark(text, sources)
+    Module { file: File { path: file, text: plain, trace: if trace.sources.len() == 0 { .None } else { .Some(trace) } }, wasm, runtime: calls_runtime }
+}
+/// Whether a module calls a hook, makes a context or hands an element a function, which only a
+/// browser can keep.
+priv fn runs_in_browser(n: Js) -> bool {
+    if n.op is .Call && (n.text == HOOK || n.kids[0].text == "react\ncreateContext") { return true }
+    if n.op is .Elem && n.kids[1].op is .Obj && (n.kids[1].kids.any { f => f.op is .Field && f.kids[0].op is .Arrow }) { return true }
+    n.kids.any { k => runs_in_browser(k) }
+}
+/// `react-select` as a name: `ReactSelect`.
+priv fn module_word(from: str) -> str {
+    let out: str = ""
+    let up = true
+    for i in 0..from.len() {
+        let b = from.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9' && !out.is_empty())
+        if !letter { up = true; continue }
+        let one = from[i..i + 1].clone()
+        out.push(if up { one.ascii_upper_str() } else { one })
+        up = false
+    }
+    out
+}
+priv fn free_name(want: str, taken: Set<str>) -> str {
+    let base = if want.is_empty() { "x" } else if is_reserved(want) { "${want}_" } else { want.clone() }
+    if !taken.contains(base) { return base }
+    let k: u64 = 2
+    while taken.contains("$base$k") { k += 1 }
+    "$base$k"
+}
+priv fn mentions_into(n: Js, mut used: Vec<Js>, mut runtime: bool) {
+    match n.op {
+        .Def | .Import => used.push(js_named(n.op, n.text, []))
+        .Rt => runtime = true
+        .At => if n.text == "checked" { runtime = true }
+        .Method => if n.text == "with" { runtime = true }
+        .Raw => if n.text.contains("$$.") { runtime = true }
+        _ => ()
+    }
+    for k in n.kids { mentions_into(k, mut used, mut runtime) }
+}
+/// Functions can be used before they appear, and constants can't: values go first, each after
+/// the values it reads while the module loads, also through functions of other modules.
+priv fn in_order(all: Homes, mine: Vec<u64>) -> Vec<u64> {
+    let seen: Vec<bool> = Vec.filled(all.items.len(), false)
+    let values: Vec<u64> = []
+    for i in mine { if all.items[i].shape is .Value { visit(all, i, mut seen, mut values) } }
+    let own: Vec<bool> = Vec.filled(all.items.len(), false)
+    for i in mine { own[i] = true }
+    let out = [i for i in values if own[i]]
+    for i in mine { if all.items[i].shape is .Function { out.push(i) } }
+    out
+}
+priv fn visit(all: Homes, i: u64, mut seen: Vec<bool>, mut out: Vec<u64>) {
+    if seen[i] { return }
+    seen[i] = true
+    for k in all.uses[i] { visit(all, k, mut seen, mut out) }
+    // A function only leads to the values it reads.
+    if all.items[i].shape is .Value { out.push(i) }
+}
+
+// Names of variables.
+
+/// A name for each variable that no other name in its scope has.
+priv fn name_vars(root: Js, vars: Vec<Var>, taken: Set<str>) -> Vec<str> {
+    let out: Vec<str> = ["" for _ in vars]
+    let known = taken.clone()
+    name_scope(root, vars, mut known, mut out)
+    out
+}
+priv fn declared(n: Js, mut ids: Vec<u32>) {
+    match n.op {
+        .Params => for k in n.kids { ids.push(k.id) }
+        .Let | .Const => ids.push(n.id)
+        .Unpack => for k in n.kids[0].kids { if k.op is .Var { ids.push(k.id) } }
+        _ => ()
+    }
+}
+/// `known` holds the names around `n`, and holds them again when this is done.
+priv fn name_scope(n: Js, vars: Vec<Var>, mut known: Set<str>, mut out: Vec<str>) {
+    let ids: Vec<u32> = []
+    match n.op {
+        .Seq => for k in n.kids { declared(k, mut ids) }
+        .Arrow => {
+            declared(n.kids[0], mut ids)
+            for k in n.kids[1].kids { declared(k, mut ids) }
+        }
+        .For | .ForOf => { if n.kids[0].op is .Var { ids.push(n.kids[0].id) } else { for k in n.kids[0].kids { if k.op is .Var { ids.push(k.id) } } } }
+        .Catch => ids.push(n.id)
+        _ => ()
+    }
+    if ids.len() == 0 {
+        for k in n.kids { name_scope(k, vars, mut known, mut out) }
+        return
+    }
+    let own: Vec<str> = []
+    for id in ids {
+        let i = id.to_u64()
+        if !out[i].is_empty() { continue }
+        let want = camel(vars[i].name)
+        while want.starts_with("_") {
+            want = want[1..want.len()].clone()
+            // The compiler numbers the names it makes up.
+            while !want.is_empty() && want.byte(want.len() - 1) <= '9' { want = want[0..want.len() - 1].clone() }
+        }
+        let name = free_name(if want.is_empty() { if n.op is .For { "i" } else if n.op is .ForOf { "item" } else { "value" } } else { want }, known)
+        let _ = known.insert(name.clone())
+        own.push(name.clone())
+        out[i] = name
+    }
+    for k in n.kids { name_scope(k, vars, mut known, mut out) }
+    for name in own { let _ = known.remove(name) }
+}
